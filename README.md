@@ -8,7 +8,7 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 
 ## ✨ Fitur Utama
 
-- **Autentikasi & Keamanan Multi-Role** — Register, Login (JWT), dan profil user (`SuperAdmin`, `Admin`, `Customer`, `Scanner`). Registrasi publik **selalu** menghasilkan `Customer` (field `role` diabaikan). Role `Scanner`/`Admin` hanya diberikan lewat `PUT /api/users/:id` oleh SuperAdmin (Admin hanya boleh Customer ⇄ Scanner).
+- **Autentikasi & Keamanan Multi-Role** — Register, Login (JWT HS256 dengan klaim `iss`/`aud`), Logout server-side, ganti password dengan revokasi sesi (`token_version`), hashing password non-blocking via `crypto.scrypt` (+ *auto-rehash* transparan dari bcrypt lama), dan profil user (`SuperAdmin`, `Admin`, `Customer`, `Scanner`). Registrasi publik **selalu** menghasilkan `Customer` (field `role` diabaikan). Role `Scanner`/`Admin` hanya diberikan lewat `PUT /api/users/:id` oleh SuperAdmin (Admin hanya boleh Customer ⇄ Scanner).
 - **Manajemen Event & Banner** — CRUD event konser, upload banner langsung ke Supabase Storage, relasi genre & venue tempat konser.
 - **Venue & Tempat Konser** — Master tipe tempat (Stadion, Indoor, Outdoor, Lapangan), katalog tempat dengan filter kategori, pencarian (nama/alamat/kota), dan paginasi.
 - **Kategori Tiket & Kuota** — CRUD kategori tiket per event (harga, kuota) dengan penanganan kuota otomatis via DB triggers.
@@ -17,7 +17,7 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 - **Payment Gateway Midtrans Snap** — Pembuatan transaksi Snap token, sinkronisasi status pembayaran, dan webhook notification (idempotent, verifikasi signature SHA-512).
 - **E-Ticket & QR Code** — Tiket otomatis dibuat setelah pembayaran berhasil. Endpoint detail tiket menyediakan embed kode SVG langsung dan endpoint download file gambar PNG.
 - **Scanner Gate Check-In** — Validasi dan check-in QR Code tiket di lokasi konser. Scanner hanya dapat memindai dan melihat rekap event yang ditugaskan Admin; Admin/SuperAdmin tetap dapat menangani semua event.
-- **Keamanan & Performa** — Rate limiting bertingkat (global, auth, booking, payment, upload, scan), CORS fleksibel (mendukung web & emulator Android `10.0.2.2`), helmet security headers, validasi skema Zod, dan structured JSON logging dengan Pino.
+- **Keamanan & Performa** — Rate limiting bertingkat (global, auth termasuk ganti password, booking, payment, upload, scan) dengan dukungan shared store Redis opsional (`REDIS_URL`) untuk multi-instance, CORS fleksibel (mendukung web & emulator Android `10.0.2.2`), helmet security headers, validasi skema Zod (termasuk batas 72 byte UTF-8 untuk password), dan structured JSON logging dengan Pino.
 - **Automated Testing** — Suite pengujian otomatis berbasis **Jest & Supertest** yang mencakup pengujian end-to-end seluruh flow utama.
 
 ---
@@ -30,10 +30,10 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 | Framework | Express 5 |
 | Database | PostgreSQL (Supabase) |
 | Akses DB | `@supabase/supabase-js` (REST) & `pg` (Connection Pooling) |
-| Auth & Keamanan | JWT (`jsonwebtoken`), `bcryptjs`, `helmet` |
+| Auth & Keamanan | JWT (`jsonwebtoken` + `iss`/`aud`), `crypto.scrypt` (non-blocking) + `bcryptjs` (fallback legacy), `helmet` |
 | CORS | `cors` (dengan dukungan dynamic dev & emulator origin) |
 | Validasi Input | **Zod** |
-| Rate Limiting | `express-rate-limit` |
+| Rate Limiting & Cache | `express-rate-limit`, `ioredis` & `rate-limit-redis` (opsional via `REDIS_URL`) |
 | Payment Gateway | **Midtrans Snap API** |
 | QR Code | `qrcode` (SVG, PNG buffer, Data URL) |
 | Upload File | `multer` → Supabase Storage |
@@ -47,7 +47,7 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 ### Tabel Utama
 | Tabel | Keterangan |
 |---|---|
-| `users` | Data akun pengguna, password ter-hash, dan role |
+| `users` | Data akun pengguna, password ter-hash (`scrypt`/legacy `bcrypt`), `token_version` revokasi sesi, dan role |
 | `events` | Data event konser (`venue_id`, `genre_id`, banner, waktu, deskripsi) |
 | `venue_types` | Master tipe tempat (Stadion, Indoor, Outdoor, Lapangan) |
 | `venues` | Tempat konser (nama venue, alamat, kota, kapasitas, foto) |
@@ -99,6 +99,7 @@ npm install
    - `config/migrations/007_security_hardening.sql` — **wajib** (unique tiket per kursi + Row Level Security). Jalankan **sebelum** men-deploy kode backend terbaru.
    - `config/migrations/008_business_rules_and_hardening.sql` — **wajib**, jalankan setelah 007 dan **sebelum** deploy kode terbaru. Isinya: status pembayaran `refunded` + kolom `needs_refund`, email unik tanpa membedakan huruf besar/kecil, constraint data (harga/kuota), index, fungsi pemeliharaan, dan jadwal pg_cron baru (melepas lock kursi dengan aman & mengubah status event otomatis). Aman dijalankan berulang. Menggantikan job pg_cron versi 006.
    - `config/migrations/009_scanner_event_assignments.sql` — **wajib** untuk membatasi Scanner ke event yang ditugaskan.
+   - `config/migrations/010_add_user_token_version.sql` — **wajib** untuk revokasi JWT berbasis `token_version` (termasuk trigger atomik saat password berubah). Jalankan **sebelum** men-deploy kode backend terbaru.
 4. Buka menu **Storage** di dashboard Supabase → pastikan terdapat 2 **Public Bucket** berikut untuk fitur unggah gambar:
    - **`events`** (Public) — tempat penyimpanan gambar banner konser (`banners/...`).
    - **`venues`** (Public) — tempat penyimpanan foto tempat konser (`venues/...`).
@@ -119,7 +120,11 @@ SUPABASE_SECRET_KEY=sb_secret_xxx
 # JWT Auth — WAJIB, minimal 32 karakter acak (server tidak mau start jika kosong/lemah)
 # Buat: node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 JWT_SECRET=isi_dengan_string_acak_hasil_perintah_di_atas
+# Wajib format durasi dengan satuan s/m/h/d/w/y (contoh: 15m, 1h, 1d)
 JWT_EXPIRES_IN=1d
+# Opsional: klaim konteks JWT (issuer & audience)
+# JWT_ISSUER=api-tiket-konser
+# JWT_AUDIENCE=tiket-konser-client
 
 # PostgreSQL Connection String (Pooler Supabase) — WAJIB
 DATABASE_URL=postgresql://postgres.xxxx:password@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres
@@ -153,7 +158,10 @@ DEFAULT_LOCK_MINUTES=15
 MAX_LOCK_MINUTES=60
 CHECKIN_OPENS_HOURS_BEFORE=6   # check-in dibuka N jam sebelum acara
 CHECKIN_CLOSES_HOURS_AFTER=12  # check-in ditutup N jam setelah acara mulai
-AUTH_USER_CACHE_TTL_MS=15000   # durasi cache pengecekan status/role user di DB (ms)
+AUTH_USER_CACHE_TTL_MS=15000   # durasi cache pengecekan status/role/token_version user di DB (ms, 0 = tanpa cache, maks 300000)
+
+# Opsional (multi-instance): Redis untuk shared auth cache & rate limiter; kosong = in-memory
+# REDIS_URL=redis://localhost:6379
 ```
 
 ### 5. Seeding Data Konser & Menjalankan Server
@@ -201,17 +209,18 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 🔐 Autentikasi (`/api/auth`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| POST | `/api/auth/register` | Publik | Mendaftar akun baru (selalu `Customer`; field `role` diabaikan) |
-| POST | `/api/auth/login` | Publik | Login & mendapatkan JWT Bearer token |
+| POST | `/api/auth/register` | Publik | Mendaftar akun baru (selalu `Customer`; field `role` diabaikan; password maks 72 byte UTF-8) |
+| POST | `/api/auth/login` | Publik | Login & mendapatkan JWT Bearer token (otomatis *rehash* akun bcrypt lama ke `scrypt`) |
 | GET | `/api/auth/me` | Login | Mendapatkan data profil user yang sedang login |
-| PUT | `/api/auth/change-password` | Login | Ganti password sendiri (`{ old_password, new_password }`, minimal 8 karakter) |
+| PUT | `/api/auth/change-password` | Login | Ganti password sendiri (`{ old_password, new_password }`, 8 karakter – 72 byte UTF-8). Menaikkan `token_version` (mencabut semua token lama) dan mengembalikan `token` baru |
+| POST | `/api/auth/logout` | Login | Mencabut seluruh JWT aktif user di sisi server dengan menaikkan `token_version` |
 
 ### 👤 Manajemen User (`/api/users`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
 | GET | `/api/users` | Admin, SuperAdmin | Daftar semua pengguna |
 | GET | `/api/users/:id` | Admin, SuperAdmin | Detail data pengguna |
-| PUT | `/api/users/:id` | Admin, SuperAdmin, Customer | Update data pengguna. Customer: hanya akun sendiri & tanpa role. Admin: akun sendiri + Customer/Scanner. SuperAdmin: semua (kecuali role sendiri) |
+| PUT | `/api/users/:id` | Admin, SuperAdmin, Customer | Update data pengguna. Customer: hanya akun sendiri & tanpa role. Admin: akun sendiri + Customer/Scanner. SuperAdmin: semua (kecuali role sendiri). Ganti password akun sendiri **dilarang** di endpoint ini (wajib lewat `PUT /api/auth/change-password`); reset password akun lain oleh Admin/SuperAdmin otomatis mencabut JWT lama target |
 | DELETE | `/api/users/:id` | SuperAdmin | Hapus akun pengguna |
 
 ### 🏟️ Tipe Tempat (`/api/venue-types`)
@@ -306,13 +315,15 @@ Semua endpoint API diawali dengan base path: `/api`
 Untuk melindungi server dari *brute-force* dan serangan *denial-of-service*, sistem menerapkan pembatasan request per IP:
 
 - **Global Limiter**: 100 request / 15 menit
-- **Auth Limiter** (`/api/auth/login`, `/api/auth/register`): 10 request / 15 menit
+- **Auth Limiter** (`/api/auth/login`, `/api/auth/register`, `/api/auth/change-password`): 10 request / 15 menit
 - **Seat Lock Limiter** (`/api/seats/lock`): 20 request / 5 menit
 - **Payment Limiter** (`/api/payments/:orderId/create`): 10 request / 5 menit
 - **Seat Generate Limiter** (`/api/seats/generate`): 10 request / 1 jam
 - **Order Creation Limiter** (`POST /api/orders`): 10 request / 5 menit
 - **Upload File Limiter** (Banner event & Foto venue): 5 request / 10 menit
 - **Scanner Check-In Limiter** (`POST /api/scanner/check-in`): 30 request / 1 menit
+
+> Jika `REDIS_URL` dikonfigurasi, seluruh limiter otomatis memakai `RedisStore` (`rate-limit-redis`) dengan `passOnStoreError: true` agar konsisten di deployment multi-instance tanpa memicu error `500` saat gangguan singkat Redis.
 
 ---
 
@@ -325,7 +336,8 @@ API/
 │   ├── db.js                          # Koneksi pool PostgreSQL (pg)
 │   ├── limits.js                      # Batas bisnis order, lock, dan check-in
 │   ├── supabase.js                    # Client instance Supabase
-│   ├── jwt.js                         # Konfigurasi secret & masa aktif JWT
+│   ├── jwt.js                         # Konfigurasi & validasi secret, expiresIn, iss, aud JWT
+│   ├── redis.js                       # Singleton klien Redis opsional (ioredis)
 │   ├── envValidation.js               # Validasi kelengkapan variabel .env
 │   └── migrations/                    # File migrasi database bertahap
 │       ├── 001_add_order_item_seats.sql
@@ -336,7 +348,8 @@ API/
 │       ├── 006_pg_cron_jobs.sql
 │       ├── 007_security_hardening.sql
 │       ├── 008_business_rules_and_hardening.sql
-│       └── 009_scanner_event_assignments.sql
+│       ├── 009_scanner_event_assignments.sql
+│       └── 010_add_user_token_version.sql
 ├── controllers/                       # Handler request/response per domain
 │   ├── authController.js
 │   ├── userController.js
@@ -396,6 +409,7 @@ API/
 │   ├── httpError.js                    # Pemetaan error API tanpa detail internal
 │   ├── logger.js                      # Pino logger & HTTP serializer
 │   ├── midtransService.js             # Integrasi Midtrans Snap & Webhook
+│   ├── password.js                    # Hashing crypto.scrypt non-blocking + fallback bcrypt legacy
 │   ├── qrCodeGenerator.js             # Generator SVG, PNG Buffer, DataURL
 │   └── storageService.js              # Pengunggah file ke Supabase Storage
 ├── docs/                              # Dokumentasi spesifikasi teknis tambahan
@@ -412,6 +426,7 @@ API/
 │   │   ├── auth-middleware.test.js
 │   │   ├── limits.test.js
 │   │   ├── payment-state.test.js
+│   │   ├── redis-store.test.js
 │   │   ├── scanner.test.js
 │   │   ├── users-authz.test.js
 │   │   └── webhook.test.js

@@ -60,6 +60,7 @@ app.use((req, res, next) => {
 // Specific Rate Limiters (MUST be before route registration to take effect)
 app.use('/api/auth/login', authLimiter);
 app.use('/api/auth/register', authLimiter);
+app.use('/api/auth/change-password', authLimiter);
 app.use('/api/seats/lock', seatLockLimiter);
 app.use('/api/payments/:orderId/create', paymentCreateLimiter);
 app.use('/api/seats/generate', seatGenerateLimiter);

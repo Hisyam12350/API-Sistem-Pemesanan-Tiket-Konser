@@ -1,7 +1,7 @@
-const bcrypt = require('bcryptjs');
 const userModel = require('../models/userModel');
 const { mapError } = require('../utils/httpError');
 const { invalidateUser } = require('../middleware/authMiddleware');
+const { hashPassword } = require('../utils/password');
 
 // Role yang boleh dikelola oleh Admin (bukan SuperAdmin). Admin tidak boleh menyentuh
 // akun Admin/SuperAdmin, dan tidak boleh menaikkan siapa pun menjadi Admin/SuperAdmin.
@@ -9,6 +9,12 @@ const ADMIN_MANAGEABLE_ROLES = ['Customer', 'Scanner'];
 
 function forbidden(res, message) {
   return res.status(403).json({ success: false, message });
+}
+
+function toPublicUser(user) {
+  if (!user) return user;
+  const { token_version, ...publicFields } = user;
+  return publicFields;
 }
 
 const userController = {
@@ -41,7 +47,7 @@ const userController = {
 
       return res.status(200).json({
         success: true,
-        data: user
+        data: toPublicUser(user)
       });
     } catch (error) {
       return mapError(error, res, 'Error on getUserById');
@@ -74,6 +80,15 @@ const userController = {
       // Dilakukan SEBELUM query DB agar tidak membocorkan apakah ID tersebut ada.
       if (actor.role !== 'SuperAdmin' && actor.role !== 'Admin' && !isSelf) {
         return forbidden(res, 'Anda hanya boleh mengubah akun Anda sendiri.');
+      }
+
+      // Ganti password akun sendiri WAJIB lewat PUT /api/auth/change-password (butuh old_password + authLimiter).
+      // Mencegah pemegang JWT curian mengambil alih akun tanpa mengetahui password lama.
+      if (isSelf && password) {
+        return forbidden(
+          res,
+          'Untuk mengubah password akun Anda sendiri, gunakan PUT /api/auth/change-password dengan menyertakan password lama.'
+        );
       }
 
       const existingUser = await userModel.findUserById(targetId);
@@ -115,29 +130,42 @@ const userController = {
         return res.status(200).json({
           success: true,
           message: 'Tidak ada perubahan.',
-          data: existingUser
+          data: toPublicUser(existingUser)
         });
       }
 
       let hashedPassword = null;
       if (password) {
-        hashedPassword = await bcrypt.hash(password, 12);
+        hashedPassword = await hashPassword(password);
       }
 
-      const updatedUser = await userModel.updateUser(targetId, {
+      const updatePayload = {
         username,
         email,
         password: hashedPassword,
         role: wantsRoleChange ? role : undefined
-      });
+      };
+      // Password diubah -> naikkan token_version agar seluruh JWT lama user langsung tidak berlaku.
+      if (hashedPassword) {
+        updatePayload.token_version = Number(existingUser.token_version ?? 0) + 1;
+      }
+
+      const updatedUser = await userModel.updateUser(targetId, updatePayload);
 
       // Role/akun berubah -> buang cache auth supaya efeknya langsung berlaku.
-      invalidateUser(targetId);
+      await invalidateUser(targetId);
+
+      if (!updatedUser) {
+        return res.status(404).json({
+          success: false,
+          message: `User dengan ID ${targetId} tidak ditemukan.`
+        });
+      }
 
       return res.status(200).json({
         success: true,
         message: 'Data user berhasil diperbarui.',
-        data: updatedUser
+        data: toPublicUser(updatedUser)
       });
     } catch (error) {
       if (error && error.code === '23505') {
@@ -161,7 +189,7 @@ const userController = {
         return res.status(403).json({ success: false, message: 'Anda tidak dapat menghapus akun Anda sendiri.' });
       }
       const deletedUser = await userModel.deleteUser(id);
-      invalidateUser(id);
+      await invalidateUser(id);
 
       if (!deletedUser) {
         return res.status(404).json({

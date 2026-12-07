@@ -5,7 +5,7 @@ const userModel = {
     const { data, error } = await supabase
       .from('users')
       .insert([{ username, email: String(email).trim().toLowerCase(), password, role }])
-      .select('id, username, email, role, created_at')
+      .select('id, username, email, role, token_version, created_at')
       .single();
 
     if (error) throw error;
@@ -15,7 +15,7 @@ const userModel = {
   async findUserByEmail(email) {
     const { data, error } = await supabase
       .from('users')
-      .select('id, username, email, password, role, created_at')
+      .select('id, username, email, password, role, token_version, created_at')
       .eq('email', String(email).trim().toLowerCase())
       .maybeSingle();
 
@@ -26,7 +26,7 @@ const userModel = {
   async findUserById(id) {
     const { data, error } = await supabase
       .from('users')
-      .select('id, username, email, role, created_at')
+      .select('id, username, email, role, token_version, created_at')
       .eq('id', id)
       .maybeSingle();
 
@@ -37,7 +37,7 @@ const userModel = {
   async getPasswordHashById(id) {
     const { data, error } = await supabase
       .from('users')
-      .select('id, password')
+      .select('id, password, token_version')
       .eq('id', id)
       .maybeSingle();
 
@@ -55,18 +55,19 @@ const userModel = {
     return data;
   },
 
-  async updateUser(id, { username, email, password, role }) {
+  async updateUser(id, { username, email, password, role, token_version }) {
     const updates = {};
     if (username) updates.username = username;
     if (email) updates.email = String(email).trim().toLowerCase();
     if (password) updates.password = password;
     if (role) updates.role = role;
+    if (Number.isInteger(token_version) && token_version >= 0) updates.token_version = token_version;
 
     const { data, error } = await supabase
       .from('users')
       .update(updates)
       .eq('id', id)
-      .select('id, username, email, role, created_at')
+      .select('id, username, email, role, token_version, created_at')
       .maybeSingle();
 
     if (error) throw error;

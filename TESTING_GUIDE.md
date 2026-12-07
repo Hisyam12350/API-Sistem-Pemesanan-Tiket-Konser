@@ -50,6 +50,7 @@ Di **Supabase SQL Editor**, pastikan file migrasi telah dieksekusi berurutan:
 - `config/migrations/007_security_hardening.sql`
 - `config/migrations/008_business_rules_and_hardening.sql`
 - `config/migrations/009_scanner_event_assignments.sql` (wajib untuk pembatasan event Scanner)
+- `config/migrations/010_add_user_token_version.sql` (wajib untuk revokasi JWT saat ganti password/logout/reset password)
 
 Pastikan pula di menu **Supabase Storage** sudah tersedia 2 bucket berstatus **Public**:
 - `events` (untuk upload banner konser via `POST`/`PUT /api/events`)
@@ -475,7 +476,7 @@ curl -X POST http://localhost:5000/api/auth/register \
 ```
 
 ### 7.2 Uji Rate Limiter Auth (Max 10 Req / 15 Menit)
-Jalankan request login berulang-ulang lebih dari 10 kali dalam 15 menit. Request ke-11 akan menerima **429 Too Many Requests**:
+Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /api/auth/change-password` berulang-ulang lebih dari 10 kali dalam 15 menit. Request ke-11 akan menerima **429 Too Many Requests**:
 ```json
 {
   "success": false,
@@ -504,10 +505,14 @@ Jalankan request login berulang-ulang lebih dari 10 kali dalam 15 menit. Request
 | **Beli Setelah Event Lewat/Ditutup** | `POST /api/seats/lock` pada event berstatus `completed` atau waktunya sudah lewat | `409` (*Penjualan tiket untuk event ini sudah ditutup.*) |
 | **Bayar Setelah Order Expired** | Bayar di Snap setelah batas waktu order | Transaksi Midtrans ikut kedaluwarsa (`expiry`). Bila uang tetap masuk, tampil di `GET /api/payments/needs-refund` |
 | **Token Lama Setelah User Dihapus / Role Diturunkan** | Pakai token lama user tsb | `401` / `403` (role dibaca dari database, bukan dari token) |
+| **Token Lama Setelah Ganti Password / Logout / Reset Admin** | Panggil `PUT /api/auth/change-password` atau `POST /api/auth/logout`, lalu pakai token lama ke `GET /api/auth/me` | `401 Unauthorized` (*Sesi tidak valid atau telah berakhir.*); token baru dari respons `change-password` tetap `200` |
+| **Bypass `old_password` lewat `PUT /api/users/:id`** | Login (Customer/Admin/SuperAdmin), `PUT /api/users/<id-sendiri>` dengan `{"password":"passwordbaru"}` | `403 Forbidden` (wajib lewat `PUT /api/auth/change-password` dengan `old_password`) |
+| **Password Unicode/Emoji > 72 Byte UTF-8** | `POST /api/auth/register` atau `PUT /api/auth/change-password` dengan 20 emoji (80 byte UTF-8) | `400 Bad Request` (*Password maksimal 72 byte*) |
+| **Token Tanpa / Salah `iss` atau `aud`** | Kirim JWT bertanda tangan secret benar tetapi `iss`/`aud` tidak cocok | `401 Unauthorized` |
 | **Upload SVG / file palsu sebagai banner** | `POST /api/events` dengan file `.svg` atau HTML bernama `.png` | `400` (hanya JPG/PNG/WEBP dengan isi file valid) |
 | **Hapus Event/Kategori yang Sudah Ada Order** | `DELETE /api/events/:id` | `409 Conflict` |
 | **Tiket Palsu** | `POST /api/scanner/check-in` dengan `kode_unik: "INVALID"` | `404 Not Found` (*Tiket tidak ditemukan*) |
-| **Customer Mengakses Scanner** | `POST /api/scanner/check-in` pakai token Customer | `403 Forbidden` (*Akses dilarang. Membutuhkan hak akses: Scanner, Admin, SuperAdmin*) |
+| **Customer Mengakses Scanner** | `POST /api/scanner/check-in` pakai token Customer | `403 Forbidden` (*Akses dilarang. Anda tidak memiliki hak akses untuk tindakan ini.* — tidak membocorkan nama role internal) |
 
 ---
 
@@ -518,10 +523,11 @@ Jalankan request login berulang-ulang lebih dari 10 kali dalam 15 menit. Request
 | `/api/auth/register` | POST | Publik | Registrasi akun baru (otomatis role `Customer`) |
 | `/api/auth/login` | POST | Publik | Login & dapatkan token JWT |
 | `/api/auth/me` | GET | Authenticated | Profil user yang sedang login |
-| `/api/auth/change-password` | PUT | Authenticated | Ganti password sendiri (`old_password`, `new_password`) |
+| `/api/auth/change-password` | PUT | Authenticated | Ganti password sendiri (`old_password`, `new_password`), mencabut token lama & mengembalikan `token` baru |
+| `/api/auth/logout` | POST | Authenticated | Mencabut seluruh JWT aktif user di sisi server (`token_version` +1) |
 | `/api/users` | GET | Admin, SuperAdmin | Daftar semua pengguna |
 | `/api/users/:id` | GET | Admin, SuperAdmin | Detail data pengguna |
-| `/api/users/:id` | PUT | Customer, Admin, SuperAdmin | Update pengguna (Customer: akun sendiri; Admin: +Customer/Scanner; SuperAdmin: semua) |
+| `/api/users/:id` | PUT | Customer, Admin, SuperAdmin | Update pengguna (tanpa ganti password sendiri; reset password akun lain oleh Admin/SuperAdmin mencabut JWT lama target) |
 | `/api/users/:id` | DELETE | SuperAdmin | Hapus akun pengguna |
 | `/api/venue-types` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar & tambah master tipe tempat konser |
 | `/api/venue-types/:id` | DELETE | Admin, SuperAdmin | Hapus tipe tempat konser |

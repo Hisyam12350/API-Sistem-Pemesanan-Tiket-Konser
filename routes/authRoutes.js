@@ -17,4 +17,7 @@ router.get('/me', verifyToken, authController.getProfile);
 // PUT /api/auth/change-password (Protected route)
 router.put('/change-password', verifyToken, validate(changePasswordSchema), authController.changePassword);
 
+// POST /api/auth/logout (Protected route — cabut sesi aktif di server)
+router.post('/logout', verifyToken, authController.logout);
+
 module.exports = router;

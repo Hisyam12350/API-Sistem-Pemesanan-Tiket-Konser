@@ -17,11 +17,17 @@ const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const userModel = require('../../models/userModel');
 const supabase = require('../../config/supabase');
-const { JWT_SECRET } = require('../../config/jwt');
+const { JWT_SECRET, JWT_ISSUER, JWT_AUDIENCE } = require('../../config/jwt');
 const storageService = require('../../utils/storageService');
 const app = require('../../app');
 
-const adminToken = () => jwt.sign({ id: 1 }, JWT_SECRET, { algorithm: 'HS256', expiresIn: '1h' });
+const adminToken = () =>
+  jwt.sign({ id: 1 }, JWT_SECRET, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+    issuer: JWT_ISSUER,
+    audience: JWT_AUDIENCE
+  });
 beforeEach(() => {
   userModel.findUserById.mockResolvedValue({ id: 1, email: 'a@x.com', role: 'Admin' });
   supabase.__upload.mockClear();
@@ -104,6 +110,14 @@ describe('upload gambar', () => {
 });
 
 describe('rate limiter & webhook', () => {
+  test('PUT /api/auth/change-password dibatasi authLimiter (429 setelah melewati batas)', async () => {
+    let last;
+    for (let i = 0; i < 12; i++) {
+      last = await request(app).put('/api/auth/change-password').send({});
+    }
+    expect(last.status).toBe(429);
+    expect(last.body.message).toMatch(/login\/registrasi/i);
+  });
   test('webhook Midtrans tidak terkena global limiter (100 request/15 menit)', async () => {
     let last;
     for (let i = 0; i < 130; i++) last = await request(app).post('/api/payments/notification').send({});

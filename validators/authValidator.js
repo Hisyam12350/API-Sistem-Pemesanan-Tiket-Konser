@@ -8,8 +8,16 @@ const { z } = require('zod');
 // Email dinormalisasi (trim + huruf kecil) supaya "Budi@x.com" dan "budi@x.com" tidak jadi dua akun.
 const emailField = z.string().trim().toLowerCase().email('Format email tidak valid').max(254, 'Email terlalu panjang');
 
-// bcrypt hanya memakai 72 byte pertama password; batas atas 72 mencegah password panjang "terpotong diam-diam".
-const newPassword = z.string().min(8, 'Password minimal 8 karakter').max(72, 'Password maksimal 72 karakter');
+// bcrypt hanya memakai 72 byte UTF-8 pertama password; batas 72 byte mencegah password
+// panjang maupun karakter non-ASCII/emoji "terpotong diam-diam".
+const MAX_BCRYPT_BYTES = 72;
+const newPassword = z
+  .string()
+  .min(8, 'Password minimal 8 karakter')
+  .refine(
+    (val) => Buffer.byteLength(val, 'utf8') <= MAX_BCRYPT_BYTES,
+    'Password maksimal 72 byte (karakter non-ASCII/emoji memakan lebih dari 1 byte)'
+  );
 
 const registerSchema = z.object({
   username: z.string().trim().min(3, 'Username minimal 3 karakter').max(50, 'Username maksimal 50 karakter'),

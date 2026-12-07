@@ -21,6 +21,7 @@ CREATE TABLE users (
   email VARCHAR UNIQUE NOT NULL,
   password VARCHAR NOT NULL,
   role Role DEFAULT 'Customer',
+  token_version INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 

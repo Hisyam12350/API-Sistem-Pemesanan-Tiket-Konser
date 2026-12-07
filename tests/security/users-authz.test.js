@@ -8,7 +8,7 @@ const userModel = require('../../models/userModel');
 const express = require('express');
 const request = require('supertest');
 const jwt = require('jsonwebtoken');
-const { JWT_SECRET } = require('../../config/jwt');
+const { JWT_SECRET, JWT_ISSUER, JWT_AUDIENCE } = require('../../config/jwt');
 const userRoutes = require('../../routes/userRoutes');
 const authRoutes = require('../../routes/authRoutes');
 
@@ -17,7 +17,13 @@ app.use(express.json());
 app.use('/api/users', userRoutes);
 app.use('/api/auth', authRoutes);
 
-const tokenFor = (id, role) => jwt.sign({ id, email: `u${id}@x.com`, role }, JWT_SECRET, { expiresIn: '5m' });
+const tokenFor = (id, role) =>
+  jwt.sign({ id, email: `u${id}@x.com`, role }, JWT_SECRET, {
+    expiresIn: '5m',
+    algorithm: 'HS256',
+    issuer: JWT_ISSUER,
+    audience: JWT_AUDIENCE
+  });
 
 const DB = {
   1: { id: 1, username: 'boss', email: 'boss@x.com', role: 'SuperAdmin' },
@@ -51,13 +57,22 @@ describe('PUT /api/users/:id — Customer', () => {
     expect(userModel.findUserById).not.toHaveBeenCalled();
   });
 
-  test('boleh mengubah username/password akun sendiri', async () => {
-    const res = await put(3, 'Customer', 3, { username: 'baru-nama', password: 'passwordbaru' });
+  test('boleh mengubah username akun sendiri', async () => {
+    const res = await put(3, 'Customer', 3, { username: 'baru-nama' });
     expect(res.status).toBe(200);
     const [, upd] = userModel.updateUser.mock.calls[0];
     expect(upd.username).toBe('baru-nama');
-    expect(upd.password).toMatch(/^\$2[aby]\$/); // ter-hash bcrypt, bukan plaintext
+    expect(upd.password).toBeNull();
+    expect(upd.token_version).toBeUndefined();
     expect(upd.role).toBeUndefined();
+    expect(res.body.data).not.toHaveProperty('token_version');
+  });
+
+  test('TIDAK bisa mengganti password akun sendiri lewat PUT /api/users/:id (wajib lewat change-password)', async () => {
+    const res = await put(3, 'Customer', 3, { password: 'passwordbaru' });
+    expect(res.status).toBe(403);
+    expect(res.body.message).toMatch(/change-password/i);
+    expect(userModel.updateUser).not.toHaveBeenCalled();
   });
 
   test('mengirim role yang sama dengan role sekarang tidak error dan tidak mengubah role', async () => {
@@ -94,6 +109,26 @@ describe('PUT /api/users/:id — Admin', () => {
   test('tidak boleh menaikkan role dirinya sendiri', async () => {
     const res = await put(2, 'Admin', 2, { role: 'SuperAdmin' });
     expect(res.status).toBe(403);
+  });
+
+  test('Admin dan SuperAdmin juga TIDAK bisa bypass old_password untuk akun sendiri lewat PUT /api/users/:id', async () => {
+    expect((await put(2, 'Admin', 2, { password: 'passwordbaru1' })).status).toBe(403);
+    expect((await put(1, 'SuperAdmin', 1, { password: 'passwordbaru1' })).status).toBe(403);
+    expect(userModel.updateUser).not.toHaveBeenCalled();
+  });
+
+  test('boleh mereset password Customer dan menaikkan token_version target', async () => {
+    const res = await put(2, 'Admin', 3, { password: 'passwordreset1' });
+    expect(res.status).toBe(200);
+    expect(userModel.updateUser.mock.calls[0][1].password).toMatch(/^\$scrypt\$/);
+    expect(userModel.updateUser.mock.calls[0][1].token_version).toBe(1);
+    expect(res.body.data).not.toHaveProperty('token_version');
+  });
+
+  test('jika user target terhapus di tengah update (updateUser -> null) kembalikan 404, bukan 200', async () => {
+    userModel.updateUser.mockResolvedValueOnce(null);
+    const res = await put(2, 'Admin', 3, { username: 'hilang' });
+    expect(res.status).toBe(404);
   });
 
   test('boleh menjadikan Customer sebagai Scanner (alur resmi membuat akun scanner)', async () => {
@@ -162,5 +197,17 @@ describe('POST /api/auth/register — role dari klien diabaikan (eksploit #2)', 
     userModel.createUser.mockRejectedValueOnce(Object.assign(new Error('dup'), { code: '23505' }));
     const res = await request(app).post('/api/auth/register').send({ username: 'biasa', email: 'b@x.com', password: 'password123' });
     expect(res.status).toBe(400);
+  });
+
+  test('error 23505 dari constraint non-email -> 409 dengan pesan netral (tidak salah sebut email)', async () => {
+    userModel.createUser.mockRejectedValueOnce(
+      Object.assign(new Error('duplicate key value violates unique constraint "users_username_key"'), {
+        code: '23505',
+        constraint: 'users_username_key'
+      })
+    );
+    const res = await request(app).post('/api/auth/register').send({ username: 'biasa', email: 'b@x.com', password: 'password123' });
+    expect(res.status).toBe(409);
+    expect(res.body.message).not.toMatch(/email/i);
   });
 });
