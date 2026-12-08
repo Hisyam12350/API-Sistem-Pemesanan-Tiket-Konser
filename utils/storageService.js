@@ -54,15 +54,27 @@ const storageService = {
 
   /**
    * Hapus file dari Supabase Storage berdasarkan Public URL. Best-effort: kegagalan hanya dicatat.
+   * Hanya menghapus URL milik Supabase Storage (/storage/v1/object/public/<bucket>/) agar URL
+   * eksternal yang kebetulan mengandung nama bucket tidak memicu panggilan remove().
    */
   async deleteFile(publicUrl, bucketName) {
-    if (!publicUrl || !bucketName) return;
+    if (!publicUrl || typeof publicUrl !== 'string' || !bucketName) return;
 
     try {
-      const marker = `/${bucketName}/`;
-      const idx = publicUrl.indexOf(marker);
-      if (idx === -1) return;
-      const filePath = decodeURIComponent(publicUrl.slice(idx + marker.length).split('?')[0]);
+      const parsedUrl = new URL(publicUrl);
+      const marker = `/storage/v1/object/public/${bucketName}/`;
+      if (!parsedUrl.pathname.startsWith(marker)) return;
+
+      const supabaseUrl = process.env.SUPABASE_URL
+        ? process.env.SUPABASE_URL.replace(/\/+$/, '')
+        : null;
+      if (supabaseUrl) {
+        const parsedSupabase = new URL(supabaseUrl);
+        if (parsedUrl.origin !== parsedSupabase.origin) return;
+      }
+
+      const filePath = decodeURIComponent(parsedUrl.pathname.slice(marker.length));
+      if (!filePath) return;
       await supabase.storage.from(bucketName).remove([filePath]);
     } catch (err) {
       logger.warn({ err: err.message, bucketName }, 'Gagal menghapus file dari Supabase Storage');

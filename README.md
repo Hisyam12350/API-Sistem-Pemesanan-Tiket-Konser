@@ -50,7 +50,7 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 | `users` | Data akun pengguna, password ter-hash (`scrypt`/legacy `bcrypt`), `token_version` revokasi sesi, dan role |
 | `events` | Data event konser (`venue_id`, `genre_id`, banner, waktu, deskripsi) |
 | `venue_types` | Master tipe tempat (Stadion, Indoor, Outdoor, Lapangan) |
-| `venues` | Tempat konser (nama venue, alamat, kota, kapasitas, foto) |
+| `venues` | Tempat konser (nama venue, alamat, kota, kapasitas, foto, opsional `jumlah_gerbang`, `denah_url`, `layout_zones`) |
 | `genres` | Master genre musik konser (Rock, Pop, Jazz, Dangdut, dll.) |
 | `ticket_categories` | Kategori tiket per event (VIP, Festival, Cat 1, dll.) + kuota total & tersedia |
 | `seats` | Kursi per kategori + status (`available`, `locked`, `booked`), `locked_by`, `locked_until` |
@@ -103,6 +103,7 @@ npm install
    - `config/migrations/010_admin_portal_enhancements.sql` — menambah kolom `tipe_kursi` & `deskripsi_gate` pada `ticket_categories`, `gate_label` pada `scanner_event_assignments`, serta index pendukung filter Portal Admin.
    - `config/migrations/010_add_user_token_version.sql` — **wajib** untuk revokasi JWT berbasis `token_version` (termasuk trigger atomik saat password berubah). Jalankan **sebelum** men-deploy kode backend terbaru.
    - `config/migrations/011_refund_requests.sql` — **wajib** untuk fitur Refund end-to-end: membuat tabel `refund_requests` (dengan partial unique index 1 pengajuan `pending` per order + RLS aktif) dan menambah kolom audit refund (`refunded_at`, `refunded_by`, `refund_reference`, `refund_note`) pada `payments`. Jalankan **sebelum** men-deploy kode backend terbaru.
+   - `config/migrations/012_venue_facility_metadata.sql` — opsional (dengan fallback aman `42703`/`PGRST204`): menambah kolom `jumlah_gerbang`, `denah_url`, `layout_zones` pada `venues` serta index `idx_events_venue_status_waktu` untuk mempercepat agregasi `linked_event_count` & `active_event`.
 4. Buka menu **Storage** di dashboard Supabase → pastikan terdapat 2 **Public Bucket** berikut untuk fitur unggah gambar:
    - **`events`** (Public) — tempat penyimpanan gambar banner konser (`banners/...`).
    - **`venues`** (Public) — tempat penyimpanan foto tempat konser (`venues/...`).
@@ -237,11 +238,12 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 📍 Tempat Konser / Venues (`/api/venues`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/venues` | Publik | Daftar venue (filter `?venue_type_id=&search=&kota=&page=&limit=`) |
-| GET | `/api/venues/:id` | Publik | Detail informasi venue |
-| POST | `/api/venues` | Admin, SuperAdmin | Tambah venue (+ upload file `gambar`) |
-| PUT | `/api/venues/:id` | Admin, SuperAdmin | Update venue (+ upload file `gambar` baru) |
-| DELETE | `/api/venues/:id` | Admin, SuperAdmin | Hapus venue (dicegah bila terikat event) |
+| GET | `/api/venues` | Publik | Daftar venue ter-enrich (`venue_types`, `linked_event_count`, `active_event`), mendukung filter `?venue_type_id=&search=&q=&kota=&page=&limit=` (pencarian mencocokkan ID integer, nama, alamat, dan kota) |
+| GET | `/api/venues/summary` | Publik | Ringkasan agregat katalog venue (`total_venues`, `max_capacity`, `by_type` beserta `count` & `sample_names`, serta `cities` unik terurut) |
+| GET | `/api/venues/:id` | Publik | Detail lengkap venue beserta `venue_types`, `linked_event_count`, dan `active_event` |
+| POST | `/api/venues` | Admin, SuperAdmin | Tambah venue via JSON atau `multipart/form-data` (+ upload file `gambar` atau `gambar_url` eksternal `http:`/`https:`, serta opsional `jumlah_gerbang`, `denah_url`, `layout_zones`) |
+| PUT | `/api/venues/:id` | Admin, SuperAdmin | Update venue (`req.file` diprioritaskan; `gambar_url: null` / `""` menghapus foto & membersihkan file lama di bucket `venues`; `gambar_url` tidak dikirim mempertahankan foto lama; mendukung `jumlah_gerbang`, `denah_url`, `layout_zones`) |
+| DELETE | `/api/venues/:id` | Admin, SuperAdmin | Hapus venue + file storage terkait (dicegah `409` bila masih dipakai event) |
 
 ### 🎵 Genre Musik (`/api/genres`)
 | Method | Endpoint | Akses | Keterangan |
@@ -369,7 +371,8 @@ API/
 │       ├── 009_scanner_event_assignments.sql
 │       ├── 010_add_user_token_version.sql
 │       ├── 010_admin_portal_enhancements.sql
-│       └── 011_refund_requests.sql
+│       ├── 011_refund_requests.sql
+│       └── 012_venue_facility_metadata.sql
 ├── controllers/                       # Handler request/response per domain
 │   ├── authController.js
 │   ├── userController.js
@@ -455,6 +458,7 @@ API/
 │   │   ├── refunds.test.js
 │   │   ├── scanner.test.js
 │   │   ├── users-authz.test.js
+│   │   ├── venues.test.js
 │   │   └── webhook.test.js
 │   └── utils/testHelpers.js
 ├── app.js                             # Inisialisasi Express server

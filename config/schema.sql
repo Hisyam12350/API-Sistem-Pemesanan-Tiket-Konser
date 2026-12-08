@@ -63,6 +63,9 @@ CREATE TABLE venues (
   kota TEXT,
   kapasitas INT,
   gambar_url TEXT,
+  jumlah_gerbang INT4,
+  denah_url TEXT,
+  layout_zones JSONB,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -301,6 +304,7 @@ ON CONFLICT (nama_tipe) DO NOTHING;
 CREATE INDEX IF NOT EXISTS idx_venues_type_id ON venues(venue_type_id);
 CREATE INDEX IF NOT EXISTS idx_venues_kota ON venues(kota);
 CREATE INDEX IF NOT EXISTS idx_events_venue_id ON events(venue_id);
+CREATE INDEX IF NOT EXISTS idx_events_venue_status_waktu ON events(venue_id, status, waktu_event ASC) WHERE venue_id IS NOT NULL;
 
 -- Index trigram agar search ILIKE tetap cepat saat data banyak
 CREATE EXTENSION IF NOT EXISTS pg_trgm;

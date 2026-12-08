@@ -54,6 +54,7 @@ Di **Supabase SQL Editor**, pastikan file migrasi telah dieksekusi berurutan:
 - `config/migrations/010_add_user_token_version.sql` (wajib untuk revokasi JWT saat ganti password/logout/reset password)
 - `config/migrations/010_admin_portal_enhancements.sql` (kolom `tipe_kursi`, `deskripsi_gate`, `gate_label`, dan index Portal Admin)
 - `config/migrations/011_refund_requests.sql` (wajib untuk tabel `refund_requests` dan kolom audit refund pada `payments`)
+- `config/migrations/012_venue_facility_metadata.sql` (opsional: kolom `jumlah_gerbang`, `denah_url`, `layout_zones` pada `venues` dan index event per venue)
 
 Pastikan pula di menu **Supabase Storage** sudah tersedia 2 bucket berstatus **Public**:
 - `events` (untuk upload banner konser via `POST`/`PUT /api/events`)
@@ -85,7 +86,7 @@ curl -X POST http://localhost:5000/api/genres \
 
 ---
 
-### 2.3 Buat Tempat Konser (Venue)
+### 2.3 Buat, Ringkas, & Kelola Tempat Konser (Venue)
 ```bash
 curl -X POST http://localhost:5000/api/venues \
   -H "Authorization: Bearer <TOKEN_ADMIN>" \
@@ -95,12 +96,19 @@ curl -X POST http://localhost:5000/api/venues \
     "nama_venue": "Stadion Utama Senayan",
     "alamat": "Jl. Pintu Satu Senayan, Gelora",
     "kota": "Jakarta Pusat",
-    "kapasitas": 50000
+    "kapasitas": 50000,
+    "gambar_url": "https://cdn.example.com/gbk.webp",
+    "jumlah_gerbang": 8,
+    "denah_url": "https://cdn.example.com/gbk-denah.webp",
+    "layout_zones": [
+      {"name":"VIP Centre","code":"VIP","color":"purple","capacity":500,"row":1},
+      {"name":"Festival A","code":"FESTA","color":"emerald","capacity":2000,"row":1}
+    ]
   }'
 ```
-> Ambil `id` venue dari response (misal: `1`).
+> Ambil `id` venue dari response (misal: `1`). Kolom `gambar_url`, `jumlah_gerbang`, `denah_url`, dan `layout_zones` bersifat opsional (field kosong `""` pada multipart otomatis dinormalisasi ke `null`).
 
-*(Opsi upload gambar venue via Multipart Form)*:
+*(Opsi upload gambar venue via Multipart Form — `req.file` diprioritaskan di atas `gambar_url`)*:
 ```bash
 curl -X POST http://localhost:5000/api/venues \
   -H "Authorization: Bearer <TOKEN_ADMIN>" \
@@ -110,6 +118,23 @@ curl -X POST http://localhost:5000/api/venues \
   -F "kota=Jakarta Pusat" \
   -F "kapasitas=50000" \
   -F "gambar=@/path/to/foto.jpg"
+```
+
+*(Opsi hapus foto venue pada mode Edit + bersihkan file lama di bucket `venues`)*:
+```bash
+curl -X PUT http://localhost:5000/api/venues/1 \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"gambar_url": null}'
+```
+
+*(Cek daftar ter-enrich dengan pencarian ID & ringkasan agregat katalog)*:
+```bash
+# Join venue_types, linked_event_count, active_event + pencarian ID
+curl -X GET "http://localhost:5000/api/venues?search=1&page=1&limit=20"
+
+# Ringkasan KPI tipe venue, max_capacity, dan daftar kota unik (Publik)
+curl -X GET http://localhost:5000/api/venues/summary
 ```
 
 ---
@@ -622,6 +647,9 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | **Check-In Saat Refund Pending** | `POST /api/scanner/check-in` pada tiket milik order yang sedang `pending` refund | `409 Conflict` (*Tiket tidak dapat dipindai karena sedang dalam proses pengajuan refund.*) |
 | **Reject Refund Tanpa Alasan Admin** | `POST /api/refunds/:id/reject` dengan `admin_note: ""` | `400 Bad Request` (*Alasan penolakan minimal 3 karakter*) |
 | **Approve Refund pada Order Non-Paid / Sudah Refunded** | `POST /api/refunds/:id/approve` saat order bukan `paid` atau payment sudah `refunded` | `409 Conflict` (tanpa memanggil Midtrans Refund API) |
+| **URL Gambar/Denah Venue Berprotokol Berbahaya** | `POST /api/venues` dengan `gambar_url: "javascript:alert(1)"` atau `denah_url: "ftp://..."` | `400 Bad Request` (hanya `http://` dan `https://` yang diterima) |
+| **Kapasitas Boolean / Overflow INT4 / ID Venue Non-Angka** | `POST /api/venues` dengan `kapasitas: true` / `2147483648` atau `GET /api/venues/abc` | `400 Bad Request` |
+| **Multipart Kosong (`kapasitas=""`, `kota=""`, `gambar_url=""`)** | `PUT /api/venues/:id` via `multipart/form-data` | `200 OK`, tersimpan `null` (bukan `""`) dan file foto lama di bucket `venues` dibersihkan |
 
 ---
 
@@ -640,8 +668,9 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | `/api/users/:id` | DELETE | SuperAdmin | Hapus akun pengguna |
 | `/api/venue-types` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar & tambah master tipe tempat konser |
 | `/api/venue-types/:id` | DELETE | Admin, SuperAdmin | Hapus tipe tempat konser |
-| `/api/venues` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog & tambah tempat konser (+ upload `gambar`) |
-| `/api/venues/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update, & hapus tempat konser |
+| `/api/venues` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog venue ter-enrich (`venue_types`, `linked_event_count`, `active_event`, cari ID) & tambah venue (+ upload `gambar` / `gambar_url` / gerbang & denah) |
+| `/api/venues/summary` | GET | Publik | Ringkasan agregat KPI tipe venue (`by_type` + `sample_names`), `total_venues`, `max_capacity`, dan daftar `cities` unik |
+| `/api/venues/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail ter-enrich, update (termasuk hapus foto via `gambar_url: null`/kosong), & hapus tempat konser |
 | `/api/genres` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar & tambah genre musik |
 | `/api/genres/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update, & hapus genre musik |
 | `/api/events` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog & buat event konser (+ upload `banner`) |
