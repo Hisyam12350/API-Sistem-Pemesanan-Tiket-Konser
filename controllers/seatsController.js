@@ -167,8 +167,10 @@ const seatsController = {
         return res.status(400).json({ success: false, message: 'seat_ids wajib berupa array dan tidak boleh kosong.' });
       }
       const seatIds = uniqueIds(seat_ids);
-
       const isAdmin = req.user && (req.user.role === 'Admin' || req.user.role === 'SuperAdmin');
+      if (!isAdmin && seatIds.length > MAX_SEATS_PER_ORDER) {
+        return res.status(400).json({ success: false, message: `Maksimal ${MAX_SEATS_PER_ORDER} kursi per permintaan.` });
+      }
       const unlocked = await Seat.unlockSeats(seatIds, isAdmin ? null : req.user.id);
       const unlockedIds = new Set(unlocked.map((s) => Number(s.id)));
       const skipped = seatIds.filter((id) => !unlockedIds.has(id)); // bukan locked / bukan milik user / sudah jadi order
@@ -180,6 +182,58 @@ const seatsController = {
       });
     } catch (error) {
       mapError(error, res, 'Error on unlockSeats');
+    }
+  },
+
+  // DELETE /api/seats/:id (Admin/SuperAdmin)
+  deleteSeat: async (req, res) => {
+    try {
+      const id = req.validated ? req.validated.id : Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ success: false, message: 'ID kursi tidak valid.' });
+      }
+
+      const result = await Seat.deleteSeatById(id);
+      if (result.outcome === 'not_found') {
+        return res.status(404).json({ success: false, message: `Kursi dengan ID ${id} tidak ditemukan.` });
+      }
+      if (result.outcome === 'in_use') {
+        return res.status(409).json({
+          success: false,
+          message: 'Kursi tidak dapat dihapus karena sedang dikunci, sudah dibooking, atau terikat riwayat pesanan/tiket.'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: `Kursi '${result.seat.nomor_kursi}' berhasil dihapus.`,
+        data: result.seat
+      });
+    } catch (error) {
+      mapError(error, res, 'Error on deleteSeat');
+    }
+  },
+
+  // DELETE /api/seats (Admin/SuperAdmin) — hapus massal kursi available
+  // Body: { seat_ids: [..] }
+  deleteSeatsBulk: async (req, res) => {
+    try {
+      const { seat_ids } = req.validated || req.body;
+      if (!Array.isArray(seat_ids) || seat_ids.length === 0) {
+        return res.status(400).json({ success: false, message: 'seat_ids wajib berupa array dan tidak boleh kosong.' });
+      }
+      const seatIds = uniqueIds(seat_ids);
+      const deleted = await Seat.deleteSeatsBulk(seatIds);
+      const deletedIds = new Set(deleted.map((s) => Number(s.id)));
+      const skipped = seatIds.filter((id) => !deletedIds.has(id));
+
+      return res.status(200).json({
+        success: true,
+        message: `${deleted.length} kursi berhasil dihapus.`,
+        data: { deleted, skipped }
+      });
+    } catch (error) {
+      mapError(error, res, 'Error on deleteSeatsBulk');
     }
   }
 };

@@ -15,12 +15,31 @@ const lockSeatsSchema = z.object({
   minutes: z.preprocess(emptyStringToNull, z.coerce.number().int().positive('Minutes harus bilangan bulat positif').max(MAX_LOCK_MINUTES, `Maksimal ${MAX_LOCK_MINUTES} menit`).nullable()).optional()
 });
 
+const MAX_ADMIN_UNLOCK_SEATS = 100;
+const MAX_DELETE_SEATS = 500;
+
 const unlockSeatsSchema = z.object({
   seat_ids: z.array(z.coerce.number().int().positive('seat_id harus angka positif')).min(1, 'seat_ids minimal 1 item').max(MAX_SEATS_PER_ORDER, `Maksimal ${MAX_SEATS_PER_ORDER} kursi per permintaan`)
+});
+
+const adminUnlockSeatsSchema = z.object({
+  seat_ids: z.array(z.coerce.number().int().positive('seat_id harus angka positif')).min(1, 'seat_ids minimal 1 item').max(MAX_ADMIN_UNLOCK_SEATS, `Maksimal ${MAX_ADMIN_UNLOCK_SEATS} kursi per permintaan admin`)
+});
+
+const deleteSeatsBulkSchema = z.object({
+  seat_ids: z.array(z.coerce.number().int().positive('seat_id harus angka positif')).min(1, 'seat_ids minimal 1 item').max(MAX_DELETE_SEATS, `Maksimal ${MAX_DELETE_SEATS} kursi per penghapusan massal`)
+});
+
+const seatIdParamSchema = z.object({
+  id: z.coerce.number().int().positive('ID kursi harus angka positif')
 });
 
 module.exports = {
   generateSeatsSchema,
   lockSeatsSchema,
-  unlockSeatsSchema
+  unlockSeatsSchema,
+  adminUnlockSeatsSchema,
+  deleteSeatsBulkSchema,
+  seatIdParamSchema,
+  MAX_ADMIN_UNLOCK_SEATS
 };

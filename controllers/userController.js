@@ -20,10 +20,22 @@ function toPublicUser(user) {
 const userController = {
   async getAllUsers(req, res) {
     try {
-      const users = await userModel.getAllUsers();
+      const { role, q, search, page, limit } = req.query || {};
+      const allowedRoles = ['SuperAdmin', 'Admin', 'Customer', 'Scanner'];
+      if (role !== undefined && role !== '' && !allowedRoles.includes(String(role))) {
+        return res.status(400).json({ success: false, message: 'Filter role tidak valid.' });
+      }
+      const result = await userModel.getAllUsers({ role, q, search, page, limit });
+      if (result && !Array.isArray(result) && Array.isArray(result.rows)) {
+        return res.status(200).json({
+          success: true,
+          data: result.rows,
+          pagination: result.pagination
+        });
+      }
       return res.status(200).json({
         success: true,
-        data: users
+        data: result
       });
     } catch (error) {
       return mapError(error, res, 'Error on getAllUsers');

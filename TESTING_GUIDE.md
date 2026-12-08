@@ -13,9 +13,10 @@ Base URL: `http://localhost:5000`
 4. [Flow 3: E-Ticket & QR Code (Customer)](#4-flow-3-e-ticket--qr-code-customer)
 5. [Flow 4: Scanner (Check-in Gate)](#5-flow-4-scanner-check-in-gate)
 6. [Flow 5: Midtrans Sandbox & Webhook](#6-flow-5-midtrans-sandbox--webhook)
-7. [Testing Validasi Input & Rate Limiter](#7-testing-validasi-input--rate-limiter)
-8. [Skenario Error & Keamanan yang Wajib Dicoba](#8-skenario-error--keamanan-yang-wajib-dicoba)
-9. [Tabel Ringkasan Endpoint](#9-tabel-ringkasan-endpoint)
+7. [Flow 6: Refund (Customer & Admin — Hybrid Midtrans + Fallback Manual)](#7-flow-6-refund-customer--admin--hybrid-midtrans--fallback-manual)
+8. [Testing Validasi Input & Rate Limiter](#8-testing-validasi-input--rate-limiter)
+9. [Skenario Error & Keamanan yang Wajib Dicoba](#9-skenario-error--keamanan-yang-wajib-dicoba)
+10. [Tabel Ringkasan Endpoint](#10-tabel-ringkasan-endpoint)
 
 ---
 
@@ -51,6 +52,8 @@ Di **Supabase SQL Editor**, pastikan file migrasi telah dieksekusi berurutan:
 - `config/migrations/008_business_rules_and_hardening.sql`
 - `config/migrations/009_scanner_event_assignments.sql` (wajib untuk pembatasan event Scanner)
 - `config/migrations/010_add_user_token_version.sql` (wajib untuk revokasi JWT saat ganti password/logout/reset password)
+- `config/migrations/010_admin_portal_enhancements.sql` (kolom `tipe_kursi`, `deskripsi_gate`, `gate_label`, dan index Portal Admin)
+- `config/migrations/011_refund_requests.sql` (wajib untuk tabel `refund_requests` dan kolom audit refund pada `payments`)
 
 Pastikan pula di menu **Supabase Storage** sudah tersedia 2 bucket berstatus **Public**:
 - `events` (untuk upload banner konser via `POST`/`PUT /api/events`)
@@ -454,9 +457,108 @@ curl -X POST http://localhost:5000/api/payments/notification \
 
 ---
 
-## 7. Testing Validasi Input & Rate Limiter
+## 7. Flow 6: Refund (Customer & Admin — Hybrid Midtrans + Fallback Manual)
 
-### 7.1 Validasi Input (Zod)
+Aturan kelayakan pengajuan refund: full order (`status_order = 'paid'`), event masih `upcoming`, diajukan minimal `REFUND_CUTOFF_HOURS` (default `24` jam / H-1) sebelum `waktu_event`, dan belum ada satu pun tiket yang dipindai (`scanned = 0`).
+
+### 7.1 Customer Mengajukan Refund Penuh
+```bash
+curl -X POST http://localhost:5000/api/refunds \
+  -H "Authorization: Bearer <TOKEN_CUSTOMER>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order_id": 1,
+    "reason": "Berhalangan hadir karena perubahan jadwal kerja"
+  }'
+```
+**Response sukses (201)**:
+```json
+{
+  "success": true,
+  "message": "Pengajuan refund berhasil dikirim dan menunggu peninjauan admin.",
+  "data": {
+    "id": 1,
+    "order_id": 1,
+    "status": "pending",
+    "amount": "1500000"
+  }
+}
+```
+> Cek status refund per order via `GET /api/refunds/order/1` atau daftar pengajuan sendiri via `GET /api/refunds`.
+
+### 7.2 Uji Pemblokiran Check-In Saat Refund `pending`
+Saat status pengajuan masih `pending`, coba scan QR tiket pesanan tersebut di gate scanner:
+```bash
+curl -X POST http://localhost:5000/api/scanner/check-in \
+  -H "Authorization: Bearer <TOKEN_SCANNER>" \
+  -H "Content-Type: application/json" \
+  -d '{"kode_unik":"TKT-1-1-ABC123","event_id":1}'
+```
+**Expected Error (409 Conflict)**:
+```json
+{
+  "success": false,
+  "message": "Tiket tidak dapat dipindai karena sedang dalam proses pengajuan refund."
+}
+```
+
+### 7.3 Customer Membatalkan Pengajuan (Opsional)
+```bash
+curl -X POST http://localhost:5000/api/refunds/1/cancel \
+  -H "Authorization: Bearer <TOKEN_CUSTOMER>"
+```
+Status berubah menjadi `cancelled` dan QR Code tiket langsung kembali aktif untuk check-in.
+
+### 7.4 Admin Menyetujui Refund (Mode Hybrid & Fallback Manual)
+1. **Coba otomatis via Midtrans Refund API (`mode: "hybrid"`, default)**:
+```bash
+curl -X POST http://localhost:5000/api/refunds/1/approve \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"hybrid","admin_note":"Disetujui sesuai kebijakan H-1"}'
+```
+- Jika metode pembayaran mendukung Midtrans Refund API → **`200 OK`** (`refund_method: "midtrans_api"`), tiket dibatalkan, `orders.status_order = 'cancelled'`, `payments.status = 'refunded'`, dan kuota + kursi otomatis kembali `available`.
+- Jika metode pembayaran / sandbox Midtrans tidak mendukung refund API (`412`/`414`) → **`422 Unprocessable Entity`** dengan `requires_manual_fallback: true`.
+
+2. **Lanjutkan dengan penyelesaian manual setelah proses di Dashboard Midtrans**:
+```bash
+curl -X POST http://localhost:5000/api/refunds/1/approve \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "manual",
+    "refund_reference": "RF-MANUAL-2026-001",
+    "admin_note": "Dana sudah dikembalikan lewat Dashboard Midtrans"
+  }'
+```
+
+### 7.5 Admin Menolak Pengajuan Refund
+```bash
+curl -X POST http://localhost:5000/api/refunds/1/reject \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"admin_note":"Tidak memenuhi kebijakan refund event ini"}'
+```
+Status menjadi `rejected` (catatan admin tampil di mobile) dan QR Code tiket kembali aktif.
+
+### 7.6 Admin Menyelesaikan Kasus `needs_refund` (Late Payment)
+```bash
+# Lihat daftar pembayaran terlambat
+curl -X GET http://localhost:5000/api/payments/needs-refund \
+  -H "Authorization: Bearer <TOKEN_ADMIN>"
+
+# Selesaikan via hybrid (coba Midtrans API dulu) atau manual
+curl -X PATCH http://localhost:5000/api/payments/1/mark-refunded \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"hybrid","refund_note":"Refund pembayaran terlambat"}'
+```
+
+---
+
+## 8. Testing Validasi Input & Rate Limiter
+
+### 8.1 Validasi Input (Zod)
 Coba kirimkan format data yang salah:
 ```bash
 # Password kurang dari 8 karakter
@@ -475,7 +577,7 @@ curl -X POST http://localhost:5000/api/auth/register \
 }
 ```
 
-### 7.2 Uji Rate Limiter Auth (Max 10 Req / 15 Menit)
+### 8.2 Uji Rate Limiter Auth (Max 10 Req / 15 Menit)
 Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /api/auth/change-password` berulang-ulang lebih dari 10 kali dalam 15 menit. Request ke-11 akan menerima **429 Too Many Requests**:
 ```json
 {
@@ -486,7 +588,7 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 
 ---
 
-## 8. Skenario Error & Keamanan yang Wajib Dicoba
+## 9. Skenario Error & Keamanan yang Wajib Dicoba
 
 | Skenario | Endpoint & Body | Hasil yang Diharapkan |
 |---|---|---|
@@ -513,10 +615,17 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | **Hapus Event/Kategori yang Sudah Ada Order** | `DELETE /api/events/:id` | `409 Conflict` |
 | **Tiket Palsu** | `POST /api/scanner/check-in` dengan `kode_unik: "INVALID"` | `404 Not Found` (*Tiket tidak ditemukan*) |
 | **Customer Mengakses Scanner** | `POST /api/scanner/check-in` pakai token Customer | `403 Forbidden` (*Akses dilarang. Anda tidak memiliki hak akses untuk tindakan ini.* — tidak membocorkan nama role internal) |
+| **Refund Lewat Batas H-1 (< 24 jam)** | `POST /api/refunds` untuk event yang mulai < `REFUND_CUTOFF_HOURS` | `409 Conflict` (*Pengajuan refund maksimal dilakukan 24 jam sebelum konser dimulai.*) |
+| **Refund Tiket Sudah Di-Scan** | `POST /api/refunds` untuk order dengan minimal 1 tiket `scanned` | `409 Conflict` (*Tiket pada pesanan ini sudah dipindai...*) |
+| **Double-Submit Pengajuan Refund** | Dua request `POST /api/refunds` untuk `order_id` yang sama saat masih `pending` | Request kedua ditolak `409 Conflict` (ditegakkan partial unique index DB) |
+| **Customer Mencoba Approve/Reject Refund** | `POST /api/refunds/:id/approve` atau `/reject` pakai token Customer | `403 Forbidden` |
+| **Check-In Saat Refund Pending** | `POST /api/scanner/check-in` pada tiket milik order yang sedang `pending` refund | `409 Conflict` (*Tiket tidak dapat dipindai karena sedang dalam proses pengajuan refund.*) |
+| **Reject Refund Tanpa Alasan Admin** | `POST /api/refunds/:id/reject` dengan `admin_note: ""` | `400 Bad Request` (*Alasan penolakan minimal 3 karakter*) |
+| **Approve Refund pada Order Non-Paid / Sudah Refunded** | `POST /api/refunds/:id/approve` saat order bukan `paid` atau payment sudah `refunded` | `409 Conflict` (tanpa memanggil Midtrans Refund API) |
 
 ---
 
-## 9. Tabel Ringkasan Endpoint
+## 10. Tabel Ringkasan Endpoint
 
 | Endpoint | Method | Role Akses | Keterangan |
 |---|---|---|---|
@@ -542,14 +651,23 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | `/api/seats?kategori_id=` | GET | Publik | Daftar kursi per kategori & status (`available`/`locked`/`booked`) |
 | `/api/seats/generate` | POST | Admin, SuperAdmin | Generate nomor kursi massal |
 | `/api/seats/lock` | POST | Customer, Admin, SuperAdmin | Kunci kursi sementara secara atomik |
-| `/api/seats/unlock` | POST | Customer, Admin, SuperAdmin | Bebaskan kunci kursi |
-| `/api/orders` | POST, GET | Customer, Admin, SuperAdmin | Buat pesanan (checkout) & riwayat pesanan |
+| `/api/seats/unlock` | POST | Customer, Admin, SuperAdmin | Bebaskan kunci kursi (Customer maks 6, Admin/SuperAdmin maks 100) |
+| `/api/seats/:id` | DELETE | Admin, SuperAdmin | Hapus 1 kursi berstatus `available` yang belum terikat order/tiket |
+| `/api/seats` | DELETE | Admin, SuperAdmin | Hapus massal kursi `available` (`{ seat_ids }`) |
+| `/api/orders` | POST, GET | Customer, Admin, SuperAdmin | Buat pesanan (checkout) & daftar pesanan (`?status=&q=&page=&limit=`) |
 | `/api/orders/:id` | GET | Customer, Admin, SuperAdmin | Detail pesanan beserta rincian item & kursi |
 | `/api/orders/:id/cancel` | POST | Customer, Admin, SuperAdmin | Batalkan pesanan pending |
 | `/api/payments/:orderId/create` | POST | Customer, Admin, SuperAdmin | Buat transaksi Snap Token Midtrans |
 | `/api/payments/:orderId` | GET | Customer, Admin, SuperAdmin | Status & sinkronisasi pembayaran dengan Midtrans |
 | `/api/payments/notification` | POST | Publik | Webhook notifikasi pembayaran dari Midtrans |
-| `/api/payments/needs-refund` | GET | Admin, SuperAdmin | Daftar pembayaran terlambat yang butuh refund manual |
+| `/api/payments/needs-refund` | GET | Admin, SuperAdmin | Daftar pembayaran terlambat yang butuh refund |
+| `/api/payments/:id/mark-refunded` | PATCH | Admin, SuperAdmin | Selesaikan refund pembayaran (`mode: "hybrid" \| "manual"`) |
+| `/api/refunds` | POST | Customer | Ajukan refund penuh untuk pesanan `paid` (H-1, 0 tiket scanned) |
+| `/api/refunds` | GET | Customer, Admin, SuperAdmin | Daftar pengajuan refund (`?status=&q=&page=&limit=`) |
+| `/api/refunds/order/:orderId` | GET | Customer, Admin, SuperAdmin | Status pengajuan refund terakhir untuk satu order |
+| `/api/refunds/:id/cancel` | POST | Customer | Batalkan pengajuan refund `pending` milik sendiri |
+| `/api/refunds/:id/approve` | POST | Admin, SuperAdmin | Setujui refund (`mode: "hybrid" \| "manual"` + audit trail) |
+| `/api/refunds/:id/reject` | POST | Admin, SuperAdmin | Tolak pengajuan refund dengan catatan admin wajib |
 | `/api/tickets` | GET | Customer, Admin, SuperAdmin | Daftar e-ticket resmi milik user |
 | `/api/tickets/:id` | GET | Customer, Admin, SuperAdmin | Detail tiket + embed SVG QR Code |
 | `/api/tickets/:id/download` | GET | Customer, Admin, SuperAdmin | Download QR Code tiket sebagai file PNG |

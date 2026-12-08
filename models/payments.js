@@ -196,6 +196,25 @@ const Payment = {
       );
       // Trigger trigger_kembalikan_kuota: kuota dikembalikan, kursi dibebaskan, order_item_seats dihapus.
       await client.query("UPDATE orders SET status_order = 'cancelled' WHERE id = $1", [orderId]);
+
+      // Sinkronkan pengajuan refund pending (jika ada) agar tidak tersangkut di antrean admin
+      await client.query('SAVEPOINT sp_sync_refund_req_webhook');
+      try {
+        await client.query(
+          `UPDATE refund_requests
+              SET status = 'approved',
+                  refund_method = COALESCE(refund_method, 'midtrans_api'),
+                  processed_at = COALESCE(processed_at, NOW()),
+                  updated_at = NOW()
+            WHERE order_id = $1 AND status = 'pending'`,
+          [orderId]
+        );
+        await client.query('RELEASE SAVEPOINT sp_sync_refund_req_webhook');
+      } catch (syncErr) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_sync_refund_req_webhook');
+        if (!syncErr || syncErr.code !== '42P01') throw syncErr;
+      }
+
       await client.query('COMMIT');
       return { outcome: 'refunded', cancelled_tickets: cancelled.rowCount, already_scanned_tickets: scanned.rows[0].n };
     } catch (err) {
@@ -220,6 +239,129 @@ const Payment = {
     return res.rows;
   },
 
+  async findById(id) {
+    const res = await pool.query(
+      `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE id = $1 LIMIT 1`,
+      [id]
+    );
+    return res.rows[0] || null;
+  },
+
+  // Tandai pembayaran yang sudah di-refund manual oleh admin (keluar dari daftar needs_refund).
+  // Urutan kunci konsisten (orders -> payments) agar tidak deadlock bila webhook refund berjalan bersamaan.
+  // Bila order terkait masih 'paid', tiket aktif & order ikut dibatalkan agar kuota/kursi konsisten.
+  async markRefundedManual(paymentId, { adminId = null, refundMethod = 'manual', refundReference = null, refundNote = null } = {}) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const lookup = await client.query('SELECT id, order_id FROM payments WHERE id = $1', [paymentId]);
+      if (lookup.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { outcome: 'not_found' };
+      }
+
+      const orderId = lookup.rows[0].order_id;
+      const orderRes = await client.query(
+        'SELECT id, status_order FROM orders WHERE id = $1 FOR UPDATE',
+        [orderId]
+      );
+      const payRes = await client.query(
+        `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE`,
+        [paymentId]
+      );
+      if (payRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { outcome: 'not_found' };
+      }
+
+      const payment = payRes.rows[0];
+      if (payment.status === 'refunded' && !payment.needs_refund) {
+        await client.query('COMMIT');
+        return { outcome: 'already_refunded', payment };
+      }
+      if (payment.status !== 'success' && !payment.needs_refund) {
+        await client.query('ROLLBACK');
+        return { outcome: 'not_refundable', payment };
+      }
+
+      let alreadyScannedTickets = 0;
+      if (orderRes.rows[0] && orderRes.rows[0].status_order === 'paid') {
+        await client.query(
+          "UPDATE tickets SET status_tiket = 'cancelled' WHERE order_id = $1 AND status_tiket = 'active'",
+          [payment.order_id]
+        );
+        const scannedRes = await client.query(
+          "SELECT COUNT(*)::int AS n FROM tickets WHERE order_id = $1 AND status_tiket = 'scanned'",
+          [payment.order_id]
+        );
+        alreadyScannedTickets = scannedRes.rows[0] ? scannedRes.rows[0].n : 0;
+        await client.query("UPDATE orders SET status_order = 'cancelled' WHERE id = $1", [payment.order_id]);
+      }
+
+      let upd;
+      await client.query('SAVEPOINT sp_payment_refund_audit');
+      try {
+        upd = await client.query(
+          `UPDATE payments
+              SET status = 'refunded',
+                  needs_refund = FALSE,
+                  refunded_at = NOW(),
+                  refunded_by = COALESCE($2, refunded_by),
+                  refund_reference = COALESCE($3, refund_reference),
+                  refund_note = COALESCE($4, refund_note)
+            WHERE id = $1
+        RETURNING ${PAYMENT_COLUMNS}`,
+          [paymentId, adminId, refundReference, refundNote]
+        );
+        await client.query('RELEASE SAVEPOINT sp_payment_refund_audit');
+      } catch (auditColErr) {
+        // ROLLBACK TO SAVEPOINT wajib di PostgreSQL agar transaksi tidak masuk status aborted (25P02)
+        await client.query('ROLLBACK TO SAVEPOINT sp_payment_refund_audit');
+        if (auditColErr && auditColErr.code === '42703') {
+          upd = await client.query(
+            `UPDATE payments
+                SET status = 'refunded', needs_refund = FALSE
+              WHERE id = $1
+          RETURNING ${PAYMENT_COLUMNS}`,
+            [paymentId]
+          );
+        } else {
+          throw auditColErr;
+        }
+      }
+
+      // Tutup juga pengajuan refund pending (jika ada) untuk order yang sama agar tidak menggantung
+      await client.query('SAVEPOINT sp_sync_refund_req_manual');
+      try {
+        await client.query(
+          `UPDATE refund_requests
+              SET status = 'approved',
+                  payment_id = COALESCE(payment_id, $2),
+                  refund_method = COALESCE(refund_method, $3),
+                  refund_reference = COALESCE($4, refund_reference),
+                  admin_note = COALESCE($5, admin_note),
+                  processed_by = COALESCE($6, processed_by),
+                  processed_at = COALESCE(processed_at, NOW()),
+                  updated_at = NOW()
+            WHERE order_id = $1 AND status = 'pending'`,
+          [orderId, paymentId, refundMethod === 'midtrans_api' ? 'midtrans_api' : 'manual', refundReference, refundNote, adminId]
+        );
+        await client.query('RELEASE SAVEPOINT sp_sync_refund_req_manual');
+      } catch (syncErr) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_sync_refund_req_manual');
+        if (!syncErr || syncErr.code !== '42P01') throw syncErr;
+      }
+
+      await client.query('COMMIT');
+      return { outcome: 'refunded', payment: upd.rows[0], already_scanned_tickets: alreadyScannedTickets };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* koneksi sudah putus */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  },
+
   // Tandai order batal/expired HANYA jika masih pending (tidak menimpa order yang sudah paid).
   async markOrderClosedIfPending(orderId, targetStatus) {
     const res = await pool.query(
@@ -230,7 +372,14 @@ const Payment = {
   },
 
   async getTicketsByOrderId(orderId) {
-    const res = await pool.query('SELECT id, order_id, kategori_id, seat_id, kode_unik, status_tiket, created_at FROM tickets WHERE order_id = $1', [orderId]);
+    const res = await pool.query(
+      `SELECT t.id, t.order_id, t.kategori_id, t.seat_id, s.nomor_kursi, t.kode_unik, t.status_tiket, t.created_at
+         FROM tickets t
+         LEFT JOIN seats s ON s.id = t.seat_id
+        WHERE t.order_id = $1
+        ORDER BY t.id`,
+      [orderId]
+    );
     return res.rows;
   }
 };

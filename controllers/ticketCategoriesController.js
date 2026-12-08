@@ -34,7 +34,7 @@ const ticketCategoryController = {
   // POST /api/ticket-categories (Admin/SuperAdmin)
   createCategory: async (req, res) => {
     try {
-      const { event_id, nama_kategori, harga, kuota_total } = req.validated || req.body;
+      const { event_id, nama_kategori, harga, kuota_total, tipe_kursi, deskripsi_gate } = req.validated || req.body;
 
       if (!event_id || !nama_kategori || harga === undefined || kuota_total === undefined) {
         return res.status(400).json({
@@ -61,7 +61,9 @@ const ticketCategoryController = {
         event_id,
         nama_kategori,
         harga: Number(harga),
-        kuota_total: Number(kuota_total)
+        kuota_total: Number(kuota_total),
+        tipe_kursi,
+        deskripsi_gate
       });
 
       res.status(201).json({ success: true, message: "Kategori tiket berhasil dibuat", data: result });
@@ -74,7 +76,7 @@ const ticketCategoryController = {
   updateCategory: async (req, res) => {
     try {
       const { id } = req.params;
-      const { nama_kategori, harga, kuota_total } = req.validated || req.body;
+      const { nama_kategori, harga, kuota_total, tipe_kursi, deskripsi_gate } = req.validated || req.body;
 
       const existing = await TicketCategory.getCategoryById(id);
       if (!existing) {
@@ -92,7 +94,9 @@ const ticketCategoryController = {
       const result = await TicketCategory.updateCategory(id, {
         nama_kategori,
         harga: harga !== undefined ? Number(harga) : undefined,
-        kuota_total: kuota_total !== undefined ? Number(kuota_total) : undefined
+        kuota_total: kuota_total !== undefined ? Number(kuota_total) : undefined,
+        tipe_kursi,
+        deskripsi_gate
       });
 
       res.status(200).json({ success: true, message: "Kategori tiket berhasil diperbarui", data: result });

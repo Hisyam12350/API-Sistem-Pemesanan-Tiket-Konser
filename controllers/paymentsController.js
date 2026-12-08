@@ -1,7 +1,7 @@
 const Payment = require('../models/payments.js');
 const Order = require('../models/orders.js');
 const userModel = require('../models/userModel.js');
-const { createTransaction, getTransactionStatus, verifySignature, mapStatus, isProduction } = require('../utils/midtransService.js');
+const { createTransaction, getTransactionStatus, refundTransaction, verifySignature, mapStatus, isProduction } = require('../utils/midtransService.js');
 const { logger } = require('../utils/logger.js');
 const { mapError } = require('../utils/httpError.js');
 const pool = require('../config/db.js');
@@ -275,6 +275,109 @@ const paymentsController = {
       return res.status(200).json({ success: true, message: 'Daftar pembayaran yang perlu di-refund.', data });
     } catch (error) {
       mapError(error, res, 'Error on listNeedsRefund');
+    }
+  },
+
+  // PATCH /api/payments/:id/mark-refunded (Admin/SuperAdmin)
+  // Menandai pembayaran (mis. kasus needs_refund) sebagai refunded; mendukung mode 'hybrid' (coba
+  // Midtrans Refund API lebih dulu) maupun 'manual' (pencatatan manual + referensi/catatan audit).
+  markRefunded: async (req, res) => {
+    try {
+      const paymentId = Number(req.params.id);
+      if (!Number.isInteger(paymentId) || paymentId <= 0) {
+        return res.status(400).json({ success: false, message: 'ID pembayaran tidak valid.' });
+      }
+
+      const body = req.body || {};
+      const mode = body.mode === 'hybrid' ? 'hybrid' : 'manual';
+      let refundReference =
+        typeof body.refund_reference === 'string' && body.refund_reference.trim()
+          ? body.refund_reference.trim().slice(0, 120)
+          : null;
+      const refundNote =
+        typeof body.refund_note === 'string' && body.refund_note.trim()
+          ? body.refund_note.trim().slice(0, 500)
+          : null;
+
+      let finalMethod = 'manual';
+      if (mode === 'hybrid') {
+        const existingPayment = await Payment.findById(paymentId);
+        if (!existingPayment) {
+          return res.status(404).json({ success: false, message: `Pembayaran dengan ID ${paymentId} tidak ditemukan.` });
+        }
+        if (existingPayment.status === 'success') {
+          if (!existingPayment.transaction_id) {
+            return res.status(422).json({
+              success: false,
+              requires_manual_fallback: true,
+              message:
+                'Transaksi ini tidak memiliki ID Midtrans untuk refund otomatis. Silakan proses secara manual lalu tandai selesai manual.'
+            });
+          }
+          const refundKey = `RF-PAY-${paymentId}-${existingPayment.order_id}`;
+          const midtransRes = await refundTransaction(existingPayment.transaction_id, {
+            refundKey,
+            amount: existingPayment.amount,
+            reason: refundNote || 'Late payment refund by admin'
+          });
+          if (midtransRes.ok) {
+            finalMethod = 'midtrans_api';
+            refundReference = midtransRes.refundKey || refundKey;
+          } else if (!midtransRes.supported) {
+            return res.status(422).json({
+              success: false,
+              requires_manual_fallback: true,
+              midtrans_status_code: midtransRes.statusCode,
+              message:
+                'Transaksi ini tidak mendukung refund API otomatis Midtrans. Silakan proses di Dashboard Midtrans lalu tandai selesai secara manual.'
+            });
+          } else {
+            return res.status(502).json({
+              success: false,
+              requires_manual_fallback: true,
+              message: 'Gagal menghubungi Midtrans Refund API. Coba lagi atau tandai manual.'
+            });
+          }
+        }
+      }
+
+      const result = await Payment.markRefundedManual(paymentId, {
+        adminId: req.user.id,
+        refundMethod: finalMethod,
+        refundReference,
+        refundNote
+      });
+      if (result.outcome === 'not_found') {
+        return res.status(404).json({ success: false, message: `Pembayaran dengan ID ${paymentId} tidak ditemukan.` });
+      }
+      if (result.outcome === 'not_refundable') {
+        return res.status(409).json({
+          success: false,
+          message: `Pembayaran berstatus '${result.payment.status}' tidak dapat ditandai sebagai refunded.`
+        });
+      }
+
+      logger.info(
+        { paymentId, orderId: result.payment.order_id, actorId: req.user.id, outcome: result.outcome, mode },
+        '[ADMIN_REFUND] pembayaran ditandai refunded'
+      );
+      if (result.already_scanned_tickets > 0) {
+        logger.warn(
+          { paymentId, orderId: result.payment.order_id, scanned: result.already_scanned_tickets },
+          '[ADMIN_REFUND] order memiliki tiket yang sudah dipindai'
+        );
+      }
+
+      return res.status(200).json({
+        success: true,
+        message:
+          result.outcome === 'already_refunded'
+            ? 'Pembayaran sudah berstatus refunded.'
+            : 'Pembayaran berhasil ditandai sebagai refunded.',
+        data: result.payment
+      });
+    } catch (error) {
+      mapError(error, res, 'Error on markRefunded');
     }
   },
 

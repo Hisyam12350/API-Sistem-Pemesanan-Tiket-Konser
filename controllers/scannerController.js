@@ -45,7 +45,11 @@ const scannerController = {
            tc.id AS category_id, tc.nama_kategori,
            e.id AS event_id, e.nama_event, e.waktu_event, e.status AS event_status, e.venue_id,
            g.nama_genre, v.nama_venue, v.alamat,
-           o.id AS order_id, o.status_order
+           o.id AS order_id, o.status_order,
+           EXISTS (
+             SELECT 1 FROM refund_requests rr
+              WHERE rr.order_id = o.id AND rr.status = 'pending'
+           ) AS has_pending_refund
          FROM tickets t
          JOIN ticket_categories tc ON tc.id = t.kategori_id
          JOIN events e ON e.id = tc.event_id
@@ -73,6 +77,14 @@ const scannerController = {
         return res.status(409).json({ success: false, message: 'Order tiket ini tidak berstatus lunas.' });
       }
 
+      // Selama pengajuan refund berstatus pending, check-in QR diblokir sementara agar tidak terjadi double-use.
+      if (ticket.has_pending_refund) {
+        return res.status(409).json({
+          success: false,
+          message: 'Tiket tidak dapat dipindai karena sedang dalam proses pengajuan refund.'
+        });
+      }
+
       if (ticket.status_tiket !== 'active') {
         return res.status(409).json({
           success: false,
@@ -95,23 +107,32 @@ const scannerController = {
         return res.status(409).json({ success: false, message: 'Check-in untuk event ini sudah ditutup.' });
       }
 
-      // CHECK-IN ATOMIK: status diubah hanya jika MASIH 'active' (dan order masih lunas) dalam satu UPDATE.
+      // CHECK-IN ATOMIK: status diubah hanya jika MASIH 'active' (dan order masih lunas serta tidak sedang pending refund) dalam satu UPDATE.
       // Bila dua scanner memindai QR yang sama bersamaan, hanya satu yang mendapat baris kembali.
       const updateResult = await pool.query(
         `UPDATE tickets
             SET status_tiket = 'scanned', scanned_at = NOW(), scanned_by = $2
           WHERE id = $1 AND status_tiket = 'active'
             AND EXISTS (SELECT 1 FROM orders o WHERE o.id = tickets.order_id AND o.status_order = 'paid')
+            AND NOT EXISTS (SELECT 1 FROM refund_requests rr WHERE rr.order_id = tickets.order_id AND rr.status = 'pending')
       RETURNING id, kode_unik, status_tiket, scanned_at, scanned_by`,
         [ticket.ticket_id, req.user.id]
       );
 
       if (updateResult.rowCount === 0) {
         const current = await pool.query(
-          'SELECT status_tiket, scanned_at FROM tickets WHERE id = $1',
+          `SELECT t.status_tiket, t.scanned_at,
+                  EXISTS (SELECT 1 FROM refund_requests rr WHERE rr.order_id = t.order_id AND rr.status = 'pending') AS has_pending_refund
+             FROM tickets t WHERE t.id = $1`,
           [ticket.ticket_id]
         );
         const row = current.rows[0];
+        if (row && row.has_pending_refund) {
+          return res.status(409).json({
+            success: false,
+            message: 'Tiket tidak dapat dipindai karena sedang dalam proses pengajuan refund.'
+          });
+        }
         return res.status(409).json({
           success: false,
           message: row && row.status_tiket === 'scanned' ? 'Tiket sudah dipindai.' : 'Tiket tidak aktif.',
@@ -185,38 +206,91 @@ const scannerController = {
   },
 
   // Semua tiket yang sudah dipindai untuk satu event.
+  // Mendukung pencarian server-side (?q=) dan export seluruh hasil sebagai CSV (?format=csv).
   async getEventScannedTickets(req, res) {
     try {
-      const { eventId, page, limit } = req.validated;
+      const { eventId, page, limit, q, format } = req.validated;
       const offset = (page - 1) * limit;
 
       if (req.user.role === 'Scanner' && !await ScannerAssignment.isAssigned(req.user.id, eventId)) {
         return res.status(403).json({ success: false, message: 'Anda tidak ditugaskan untuk event ini.' });
       }
 
+      const searchTerm = typeof q === 'string' && q.trim() ? `%${escapeLike(q.trim())}%` : null;
+      const whereParts = ["e.id = $1", "t.status_tiket = 'scanned'"];
+      const baseParams = [eventId];
+
+      if (searchTerm) {
+        baseParams.push(searchTerm);
+        const idx = baseParams.length;
+        whereParts.push(
+          `(t.kode_unik ILIKE $${idx} ESCAPE '\\' OR COALESCE(s.nomor_kursi, '') ILIKE $${idx} ESCAPE '\\' OR tc.nama_kategori ILIKE $${idx} ESCAPE '\\' OR COALESCE(buyer.username, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(u.username, '') ILIKE $${idx} ESCAPE '\\')`
+        );
+      }
+
+      const whereSql = whereParts.join(' AND ');
+      const fromJoins = `
+        FROM tickets t
+        JOIN ticket_categories tc ON tc.id = t.kategori_id
+        JOIN events e ON e.id = tc.event_id
+        LEFT JOIN orders o ON o.id = t.order_id
+        LEFT JOIN users buyer ON buyer.id = o.cutsomer_id
+        LEFT JOIN seats s ON s.id = t.seat_id
+        LEFT JOIN users u ON u.id = t.scanned_by`;
+
+      if (format === 'csv') {
+        const exportResult = await pool.query(
+          `SELECT t.id, t.kode_unik, t.status_tiket, t.scanned_at, t.scanned_by,
+                  u.username AS scanner_username,
+                  buyer.username AS buyer_name,
+                  s.nomor_kursi, tc.nama_kategori, e.nama_event
+             ${fromJoins}
+            WHERE ${whereSql}
+            ORDER BY t.scanned_at DESC
+            LIMIT 10000`,
+          baseParams
+        );
+
+        const header = ['Ticket ID', 'Kode Unik', 'Nama Pembeli', 'Kategori', 'Nomor Kursi', 'Petugas Scanner', 'Waktu Check-In'];
+        const lines = [header.join(',')];
+        for (const row of exportResult.rows) {
+          lines.push([
+            csvCell(row.id),
+            csvCell(row.kode_unik),
+            csvCell(row.buyer_name || ''),
+            csvCell(row.nama_kategori || ''),
+            csvCell(row.nomor_kursi || ''),
+            csvCell(row.scanner_username || ''),
+            csvCell(row.scanned_at ? new Date(row.scanned_at).toISOString() : '')
+          ].join(','));
+        }
+
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="scanned-event-${eventId}.csv"`);
+        return res.status(200).send(lines.join('\n'));
+      }
+
       const countResult = await pool.query(
-        `SELECT COUNT(*)::int AS total
-           FROM tickets t JOIN ticket_categories tc ON tc.id = t.kategori_id
-          WHERE tc.event_id = $1 AND t.status_tiket = 'scanned'`,
-        [eventId]
+        `SELECT COUNT(*)::int AS total ${fromJoins} WHERE ${whereSql}`,
+        baseParams
       );
       const total = countResult.rows[0].total;
 
-      // Alamat email scanner TIDAK ikut dikirim (data pribadi yang tidak dibutuhkan untuk daftar ini).
+      // Alamat email scanner/pembeli TIDAK ikut dikirim (data pribadi yang tidak dibutuhkan untuk rekap ini).
+      const dataParams = [...baseParams, limit, offset];
+      const limitIdx = baseParams.length + 1;
+      const offsetIdx = baseParams.length + 2;
       const dataResult = await pool.query(
         `SELECT t.id, t.kode_unik, t.status_tiket, t.scanned_at, t.scanned_by, u.username,
+                buyer.username AS buyer_name,
                 s.id AS seat_id, s.nomor_kursi,
                 tc.id AS kategori_id, tc.nama_kategori,
                 e.id AS event_id, e.nama_event, e.waktu_event
-           FROM tickets t
-           JOIN ticket_categories tc ON tc.id = t.kategori_id
-           JOIN events e ON e.id = tc.event_id
-           LEFT JOIN seats s ON s.id = t.seat_id
-           LEFT JOIN users u ON u.id = t.scanned_by
-          WHERE e.id = $1 AND t.status_tiket = 'scanned'
+           ${fromJoins}
+          WHERE ${whereSql}
           ORDER BY t.scanned_at DESC
-          LIMIT $2 OFFSET $3`,
-        [eventId, limit, offset]
+          LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        dataParams
       );
 
       return res.status(200).json({
@@ -224,6 +298,8 @@ const scannerController = {
         message: 'Daftar tiket yang dipindai untuk event.',
         data: dataResult.rows.map((row) => ({
           ...formatScanRow(row),
+          buyer_name: row.buyer_name || null,
+          buyer: row.buyer_name ? { username: row.buyer_name } : null,
           users: row.username ? { username: row.username } : null
         })),
         pagination: { page, limit, total, totalPages: Math.ceil(total / limit) }
@@ -234,8 +310,8 @@ const scannerController = {
   },
   async assignScanner(req, res) {
     try {
-      const { eventId, scanner_id } = req.validated;
-      const assignment = await ScannerAssignment.assign(scanner_id, eventId, req.user.id);
+      const { eventId, scanner_id, gate_label } = req.validated;
+      const assignment = await ScannerAssignment.assign(scanner_id, eventId, req.user.id, gate_label);
       return res.status(201).json({ success: true, message: 'Scanner ditugaskan ke event.', data: assignment });
     } catch (error) {
       return mapError(error, res, 'Error on assignScanner');
@@ -275,6 +351,22 @@ function formatScanRow(row) {
       }
     }
   };
+}
+
+function escapeLike(str) {
+  return String(str).replace(/[\\%_]/g, '\\$&');
+}
+
+// Netralisasi karakter formula spreadsheet (=, +, -, @) untuk mencegah CSV injection.
+function csvCell(val) {
+  let s = val === null || val === undefined ? '' : String(val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 }
 
 module.exports = scannerController;

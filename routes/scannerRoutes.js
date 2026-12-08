@@ -6,6 +6,7 @@ const { validate } = require('../middleware/validationMiddleware');
 const {
   checkInSchema,
   pageQuerySchema,
+  eventScannedQuerySchema,
   eventParamSchema,
   assignmentParamsSchema,
   assignScannerSchema
@@ -41,7 +42,7 @@ router.get(
   verifyToken,
   authorizeRoles('Scanner', 'Admin', 'SuperAdmin'),
   validate(eventParamSchema, 'params'),
-  validate(pageQuerySchema, 'query'),
+  validate(eventScannedQuerySchema, 'query'),
   scannerController.getEventScannedTickets
 );
 

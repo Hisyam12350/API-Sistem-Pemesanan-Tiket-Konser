@@ -21,6 +21,7 @@ const venueRoutes = require('./routes/venueRoutes');
 const genreRoutes = require('./routes/genreRoutes');
 const scannerRoutes = require('./routes/scannerRoutes');
 const ticketRoutes = require('./routes/ticketRoutes');
+const refundRoutes = require('./routes/refundRoutes');
 
 const { logger, loggerMiddleware } = require('./utils/logger');
 const { serverError } = require('./utils/httpError');
@@ -91,6 +92,7 @@ app.use('/api/venues', venueRoutes);
 app.use('/api/genres', genreRoutes);
 app.use('/api/scanner', scannerRoutes);
 app.use('/api/tickets', ticketRoutes);
+app.use('/api/refunds', refundRoutes);
 
 // Handling Route 404 (Not Found)
 app.use((req, res) => {

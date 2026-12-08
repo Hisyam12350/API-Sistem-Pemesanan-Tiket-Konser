@@ -21,10 +21,11 @@ function createLimiterStore(prefix) {
   });
 }
 
-function createLimiter(prefix, { windowMs, limit, message }) {
+function createLimiter(prefix, { windowMs, limit, message, skip }) {
   return rateLimit({
     windowMs,
     limit,
+    skip,
     standardHeaders: true,
     legacyHeaders: false,
     // Jangan lumpuhkan seluruh API dengan 500 jika Redis mengalami gangguan sesaat;
@@ -36,9 +37,15 @@ function createLimiter(prefix, { windowMs, limit, message }) {
   });
 }
 
+// Default 600 req/15m di dev/prod agar trafik BFF Next.js dari satu IP tidak mudah terkena 429;
+// tetap 100 di NODE_ENV=test agar suite pengujian keamanan rate limiter konsisten.
+const GLOBAL_LIMIT =
+  Number(process.env.RATE_LIMIT_GLOBAL_MAX) ||
+  (process.env.NODE_ENV === 'test' ? 100 : 600);
+
 const globalLimiter = createLimiter('global', {
   windowMs: 15 * 60 * 1000,
-  limit: 100,
+  limit: GLOBAL_LIMIT,
   message: 'Terlalu banyak request, coba lagi nanti'
 });
 
@@ -72,9 +79,11 @@ const orderLimiter = createLimiter('order', {
   message: 'Terlalu banyak pembuatan order, coba lagi nanti'
 });
 
+// Hanya batasi request multipart/form-data (upload file); edit teks/status via JSON tidak dihitung.
 const uploadLimiter = createLimiter('upload', {
   windowMs: 10 * 60 * 1000,
   limit: 5,
+  skip: (req) => !(req.is && req.is('multipart/form-data')),
   message: 'Terlalu banyak upload file, coba lagi nanti'
 });
 
@@ -82,6 +91,12 @@ const scannerLimiter = createLimiter('scanner', {
   windowMs: 1 * 60 * 1000,
   limit: 30,
   message: 'Terlalu banyak percobaan scan, coba lagi sebentar'
+});
+
+const refundLimiter = createLimiter('refund', {
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  message: 'Terlalu banyak permintaan refund, coba lagi nanti'
 });
 
 module.exports = {
@@ -93,6 +108,7 @@ module.exports = {
   orderLimiter,
   uploadLimiter,
   scannerLimiter,
+  refundLimiter,
   createLimiterStore,
   createLimiter
 };

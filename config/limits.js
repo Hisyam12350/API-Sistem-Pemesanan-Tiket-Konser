@@ -18,5 +18,8 @@ module.exports = {
 
   // Check-in dibuka sekian jam SEBELUM waktu event dimulai, dan ditutup sekian jam SETELAH mulai.
   CHECKIN_OPENS_HOURS_BEFORE: intFromEnv('CHECKIN_OPENS_HOURS_BEFORE', 6, { max: 72 }),
-  CHECKIN_CLOSES_HOURS_AFTER: intFromEnv('CHECKIN_CLOSES_HOURS_AFTER', 12, { max: 72 })
+  CHECKIN_CLOSES_HOURS_AFTER: intFromEnv('CHECKIN_CLOSES_HOURS_AFTER', 12, { max: 72 }),
+
+  // Batas pengajuan refund oleh Customer: minimal N jam sebelum waktu_event (default H-1 = 24 jam).
+  REFUND_CUTOFF_HOURS: intFromEnv('REFUND_CUTOFF_HOURS', 24, { min: 0, max: 720 })
 };

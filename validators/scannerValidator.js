@@ -11,6 +11,11 @@ const pageQuerySchema = z.object({
   limit: z.coerce.number().int().min(1, 'limit minimal 1').max(100, 'limit maksimal 100').default(20)
 });
 
+const eventScannedQuerySchema = pageQuerySchema.extend({
+  q: z.string().trim().max(100, 'q maksimal 100 karakter').optional(),
+  format: z.enum(['json', 'csv']).optional()
+});
+
 const eventParamSchema = z.object({
   eventId: z.coerce.number().int().positive('eventId harus angka positif')
 });
@@ -20,13 +25,17 @@ const assignmentParamsSchema = z.object({
   scannerId: z.coerce.number().int().positive('scannerId harus angka positif')
 });
 
+const emptyToNull = (val) => (val === '' ? null : val);
+
 const assignScannerSchema = z.object({
-  scanner_id: z.coerce.number().int().positive('scanner_id harus angka positif')
+  scanner_id: z.coerce.number().int().positive('scanner_id harus angka positif'),
+  gate_label: z.preprocess(emptyToNull, z.string().trim().max(100, 'gate_label maksimal 100 karakter').nullable()).optional()
 });
 
 module.exports = {
   checkInSchema,
   pageQuerySchema,
+  eventScannedQuerySchema,
   eventParamSchema,
   assignmentParamsSchema,
   assignScannerSchema

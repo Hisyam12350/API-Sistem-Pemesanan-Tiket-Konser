@@ -128,14 +128,102 @@ const Order = {
     }
   },
 
-  async getOrders(userId, role) {
+  async getOrders(userId, role, filters = {}) {
     await expireOverdueOrders();
-    let result;
-    if (isAdminRole(role)) {
-      result = await pool.query('SELECT ' + ORDER_COLUMNS + ' FROM orders ORDER BY created_at DESC');
-    } else {
-      result = await pool.query('SELECT ' + ORDER_COLUMNS + ' FROM orders WHERE cutsomer_id = $1 ORDER BY created_at DESC', [userId]);
+    const { status, q, page, limit } = filters;
+
+    const whereParts = [];
+    const params = [];
+
+    if (!isAdminRole(role)) {
+      params.push(userId);
+      whereParts.push(`o.cutsomer_id = $${params.length}`);
     }
+
+    const allowedStatuses = ['pending', 'paid', 'expired', 'cancelled'];
+    if (status && allowedStatuses.includes(String(status).toLowerCase())) {
+      params.push(String(status).toLowerCase());
+      whereParts.push(`o.status_order = $${params.length}`);
+    }
+
+    const searchTerm = typeof q === 'string' && q.trim() ? `%${q.trim().replace(/[\\%_]/g, '\\$&')}%` : null;
+    if (searchTerm) {
+      params.push(searchTerm);
+      const idx = params.length;
+      whereParts.push(
+        `(o.id::text ILIKE $${idx} ESCAPE '\\' OR COALESCE(u.username, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(u.email, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(ev.nama_event, '') ILIKE $${idx} ESCAPE '\\')`
+      );
+    }
+
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const baseJoins = `
+      FROM orders o
+      LEFT JOIN users u ON u.id = o.cutsomer_id
+      LEFT JOIN LATERAL (
+        SELECT e.id AS event_id,
+               e.nama_event,
+               e.waktu_event,
+               COALESCE(SUM(oi.jumlah), 0)::int AS total_tickets
+          FROM order_items oi
+          JOIN ticket_categories tc ON tc.id = oi.kategori_id
+          JOIN events e ON e.id = tc.event_id
+         WHERE oi.order_id = o.id
+         GROUP BY e.id, e.nama_event, e.waktu_event
+         LIMIT 1
+      ) ev ON TRUE`;
+
+    const hasPagination =
+      (page !== undefined && page !== '') || (limit !== undefined && limit !== '');
+    if (hasPagination) {
+      const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+      const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
+      const offset = (safePage - 1) * safeLimit;
+
+      const countRes = await pool.query(`SELECT COUNT(*)::int AS total ${baseJoins} ${whereSql}`, params);
+      const total = countRes.rows[0].total;
+
+      const dataParams = [...params, safeLimit, offset];
+      const result = await pool.query(
+        `SELECT o.id, o.cutsomer_id, o.total_pembayaran, o.status_order, o.batas_waktu_bayar, o.created_at,
+                u.username AS buyer_name,
+                u.email AS buyer_email,
+                ev.event_id,
+                ev.nama_event,
+                ev.waktu_event,
+                COALESCE(ev.total_tickets, 0)::int AS total_tickets
+           ${baseJoins}
+          ${whereSql}
+          ORDER BY o.created_at DESC
+          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        dataParams
+      );
+
+      const totalPages = Math.ceil(total / safeLimit);
+      return {
+        rows: result.rows,
+        pagination: {
+          page: safePage,
+          limit: safeLimit,
+          total,
+          totalPages,
+          total_pages: totalPages
+        }
+      };
+    }
+
+    const result = await pool.query(
+      `SELECT o.id, o.cutsomer_id, o.total_pembayaran, o.status_order, o.batas_waktu_bayar, o.created_at,
+              u.username AS buyer_name,
+              u.email AS buyer_email,
+              ev.event_id,
+              ev.nama_event,
+              ev.waktu_event,
+              COALESCE(ev.total_tickets, 0)::int AS total_tickets
+         ${baseJoins}
+        ${whereSql}
+        ORDER BY o.created_at DESC`,
+      params
+    );
     return result.rows;
   },
 

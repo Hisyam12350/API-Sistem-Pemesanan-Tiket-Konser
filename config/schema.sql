@@ -87,6 +87,8 @@ CREATE TABLE ticket_categories (
   harga NUMERIC NOT NULL,
   kuota_total INT4 NOT NULL,
   kuota_tersedia INT4 NOT NULL,
+  tipe_kursi VARCHAR(20) NOT NULL DEFAULT 'numbered' CHECK (tipe_kursi IN ('numbered', 'standing')),
+  deskripsi_gate TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -134,7 +136,30 @@ CREATE TABLE payments (
   payment_method TEXT,
   amount NUMERIC NOT NULL,
   status payment_status DEFAULT 'pending',
+  refunded_at TIMESTAMPTZ,
+  refunded_by INT8 REFERENCES users(id) ON DELETE SET NULL,
+  refund_reference TEXT,
+  refund_note TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE refund_requests (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INT8 NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  payment_id INT8 REFERENCES payments(id) ON DELETE SET NULL,
+  customer_id INT8 NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  amount NUMERIC NOT NULL CHECK (amount >= 0),
+  reason TEXT NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+  refund_method VARCHAR(20)
+    CHECK (refund_method IS NULL OR refund_method IN ('midtrans_api', 'manual')),
+  refund_reference TEXT,
+  admin_note TEXT,
+  processed_by INT8 REFERENCES users(id) ON DELETE SET NULL,
+  processed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE tickets (

@@ -225,6 +225,62 @@ const Seat = {
       [seatIds, userId]
     );
     return res.rows;
+  },
+
+  // Hapus satu kursi ONLY bila status available (atau lock basi tanpa order) dan tidak punya riwayat order/tiket.
+  async deleteSeatById(id) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = await client.query(
+        `SELECT s.id, s.kategori_id, s.nomor_kursi, s.status_kursi,
+                (
+                  (s.status_kursi = 'available' OR ${STALE_LOCK_SQL})
+                  AND NOT EXISTS (SELECT 1 FROM order_item_seats ois WHERE ois.seat_id = s.id)
+                  AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.seat_id = s.id)
+                ) AS deletable
+           FROM seats s
+          WHERE s.id = $1
+            FOR UPDATE OF s`,
+        [id]
+      );
+
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { outcome: 'not_found' };
+      }
+
+      if (!existing.rows[0].deletable) {
+        await client.query('ROLLBACK');
+        return { outcome: 'in_use', seat: existing.rows[0] };
+      }
+
+      const del = await client.query(
+        'DELETE FROM seats WHERE id = $1 RETURNING id, kategori_id, nomor_kursi, status_kursi',
+        [id]
+      );
+      await client.query('COMMIT');
+      return { outcome: 'deleted', seat: del.rows[0] };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* abaikan */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  },
+
+  // Hapus kursi massal: hanya menghapus kursi available (atau lock basi tanpa order) & tanpa tiket/order.
+  async deleteSeatsBulk(seatIds) {
+    const res = await pool.query(
+      `DELETE FROM seats s
+        WHERE s.id = ANY($1::bigint[])
+          AND (s.status_kursi = 'available' OR ${STALE_LOCK_SQL})
+          AND NOT EXISTS (SELECT 1 FROM order_item_seats ois WHERE ois.seat_id = s.id)
+          AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.seat_id = s.id)
+    RETURNING s.id, s.kategori_id, s.nomor_kursi, s.status_kursi`,
+      [seatIds]
+    );
+    return res.rows;
   }
 };
 

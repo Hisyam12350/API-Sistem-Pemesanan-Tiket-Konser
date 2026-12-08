@@ -21,8 +21,21 @@ const ordersController = {
 
   getOrders: async (req, res) => {
     try {
-      const orders = await Order.getOrders(req.user.id, req.user.role);
-      res.status(200).json({ success: true, message: 'Daftar order.', data: orders });
+      const { status, q, page, limit } = req.query || {};
+      const allowedStatuses = ['pending', 'paid', 'expired', 'cancelled'];
+      if (status !== undefined && status !== '' && !allowedStatuses.includes(String(status).toLowerCase())) {
+        return res.status(400).json({ success: false, message: 'Filter status order tidak valid.' });
+      }
+      const result = await Order.getOrders(req.user.id, req.user.role, { status, q, page, limit });
+      if (result && !Array.isArray(result) && Array.isArray(result.rows)) {
+        return res.status(200).json({
+          success: true,
+          message: 'Daftar order.',
+          data: result.rows,
+          pagination: result.pagination
+        });
+      }
+      res.status(200).json({ success: true, message: 'Daftar order.', data: result });
     } catch (error) {
       mapError(error, res, 'Error on getOrders');
     }

@@ -16,6 +16,14 @@ router.get(
   paymentsController.listNeedsRefund
 );
 
+// Admin: tandai pembayaran sudah selesai di-refund manual
+router.patch(
+  '/:id/mark-refunded',
+  verifyToken,
+  authorizeRoles('Admin', 'SuperAdmin'),
+  paymentsController.markRefunded
+);
+
 router.post(
   '/:orderId/create',
   verifyToken,

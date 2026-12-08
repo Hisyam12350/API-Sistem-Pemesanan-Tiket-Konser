@@ -14,7 +14,7 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 - **Kategori Tiket & Kuota** — CRUD kategori tiket per event (harga, kuota) dengan penanganan kuota otomatis via DB triggers.
 - **Kursi & Seat Locking Otomatis** — Generate nomor kursi massal, penguncian kursi sementara (atomik, anti rebutan), unlock manual, serta auto-release jika masa lock kadaluwarsa (*stale lock recovery*).
 - **Checkout & Pemesanan** — Buat pesanan dari kursi yang terkunci, kalkulasi total harga, pembatalan pesanan pending dengan pengembalian kuota & kursi secara otomatis.
-- **Payment Gateway Midtrans Snap** — Pembuatan transaksi Snap token, sinkronisasi status pembayaran, dan webhook notification (idempotent, verifikasi signature SHA-512).
+- **Payment Gateway Midtrans Snap & Refund Hybrid** — Pembuatan transaksi Snap token, sinkronisasi status pembayaran, webhook notification (idempotent, verifikasi signature SHA-512), serta pengajuan & persetujuan refund penuh (`POST /api/refunds`) dengan pencairan hybrid (Midtrans Refund API otomatis + fallback manual dengan audit trail) dan pemblokiran check-in QR selama pengajuan `pending`.
 - **E-Ticket & QR Code** — Tiket otomatis dibuat setelah pembayaran berhasil. Endpoint detail tiket menyediakan embed kode SVG langsung dan endpoint download file gambar PNG.
 - **Scanner Gate Check-In** — Validasi dan check-in QR Code tiket di lokasi konser. Scanner hanya dapat memindai dan melihat rekap event yang ditugaskan Admin; Admin/SuperAdmin tetap dapat menangani semua event.
 - **Keamanan & Performa** — Rate limiting bertingkat (global, auth termasuk ganti password, booking, payment, upload, scan) dengan dukungan shared store Redis opsional (`REDIS_URL`) untuk multi-instance, CORS fleksibel (mendukung web & emulator Android `10.0.2.2`), helmet security headers, validasi skema Zod (termasuk batas 72 byte UTF-8 untuk password), dan structured JSON logging dengan Pino.
@@ -57,7 +57,8 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 | `orders` | Pesanan tiket (`cutsomer_id`, status, total bayar, batas waktu bayar) |
 | `order_items` | Item dalam pesanan (kategori, jumlah, harga satuan) |
 | `order_item_seats` | Junction kursi spesifik yang dipilih untuk setiap order item |
-| `payments` | Transaksi pembayaran (Snap token, status, redirect URL, midtrans ID) |
+| `payments` | Transaksi pembayaran (Snap token, status, redirect URL, midtrans ID, `needs_refund`, kolom audit refund) |
+| `refund_requests` | Pengajuan refund penuh oleh Customer, status (`pending`/`approved`/`rejected`/`cancelled`), metode (`midtrans_api`/`manual`), referensi, dan catatan admin |
 | `scanner_event_assignments` | Penugasan akun Scanner ke event yang boleh ditangani |
 | `tickets` | E-ticket (kode unik `TKT-...`, status, waktu scan, petugas scan) |
 
@@ -99,7 +100,9 @@ npm install
    - `config/migrations/007_security_hardening.sql` — **wajib** (unique tiket per kursi + Row Level Security). Jalankan **sebelum** men-deploy kode backend terbaru.
    - `config/migrations/008_business_rules_and_hardening.sql` — **wajib**, jalankan setelah 007 dan **sebelum** deploy kode terbaru. Isinya: status pembayaran `refunded` + kolom `needs_refund`, email unik tanpa membedakan huruf besar/kecil, constraint data (harga/kuota), index, fungsi pemeliharaan, dan jadwal pg_cron baru (melepas lock kursi dengan aman & mengubah status event otomatis). Aman dijalankan berulang. Menggantikan job pg_cron versi 006.
    - `config/migrations/009_scanner_event_assignments.sql` — **wajib** untuk membatasi Scanner ke event yang ditugaskan.
+   - `config/migrations/010_admin_portal_enhancements.sql` — menambah kolom `tipe_kursi` & `deskripsi_gate` pada `ticket_categories`, `gate_label` pada `scanner_event_assignments`, serta index pendukung filter Portal Admin.
    - `config/migrations/010_add_user_token_version.sql` — **wajib** untuk revokasi JWT berbasis `token_version` (termasuk trigger atomik saat password berubah). Jalankan **sebelum** men-deploy kode backend terbaru.
+   - `config/migrations/011_refund_requests.sql` — **wajib** untuk fitur Refund end-to-end: membuat tabel `refund_requests` (dengan partial unique index 1 pengajuan `pending` per order + RLS aktif) dan menambah kolom audit refund (`refunded_at`, `refunded_by`, `refund_reference`, `refund_note`) pada `payments`. Jalankan **sebelum** men-deploy kode backend terbaru.
 4. Buka menu **Storage** di dashboard Supabase → pastikan terdapat 2 **Public Bucket** berikut untuk fitur unggah gambar:
    - **`events`** (Public) — tempat penyimpanan gambar banner konser (`banners/...`).
    - **`venues`** (Public) — tempat penyimpanan foto tempat konser (`venues/...`).
@@ -158,6 +161,7 @@ DEFAULT_LOCK_MINUTES=15
 MAX_LOCK_MINUTES=60
 CHECKIN_OPENS_HOURS_BEFORE=6   # check-in dibuka N jam sebelum acara
 CHECKIN_CLOSES_HOURS_AFTER=12  # check-in ditutup N jam setelah acara mulai
+REFUND_CUTOFF_HOURS=24         # batas maksimal pengajuan refund (N jam sebelum waktu_event, default H-1)
 AUTH_USER_CACHE_TTL_MS=15000   # durasi cache pengecekan status/role/token_version user di DB (ms, 0 = tanpa cache, maks 300000)
 
 # Opsional (multi-instance): Redis untuk shared auth cache & rate limiter; kosong = in-memory
@@ -218,7 +222,7 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 👤 Manajemen User (`/api/users`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/users` | Admin, SuperAdmin | Daftar semua pengguna |
+| GET | `/api/users` | Admin, SuperAdmin | Daftar pengguna (mendukung `?role=&q=&page=&limit=`) |
 | GET | `/api/users/:id` | Admin, SuperAdmin | Detail data pengguna |
 | PUT | `/api/users/:id` | Admin, SuperAdmin, Customer | Update data pengguna. Customer: hanya akun sendiri & tanpa role. Admin: akun sendiri + Customer/Scanner. SuperAdmin: semua (kecuali role sendiri). Ganti password akun sendiri **dilarang** di endpoint ini (wajib lewat `PUT /api/auth/change-password`); reset password akun lain oleh Admin/SuperAdmin otomatis mencabut JWT lama target |
 | DELETE | `/api/users/:id` | SuperAdmin | Hapus akun pengguna |
@@ -251,7 +255,7 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 🎤 Event Konser (`/api/events`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/events` | Publik | Daftar semua event konser |
+| GET | `/api/events` | Publik | Daftar event konser (join `venues` & `genres`, mendukung `?status=&genre_id=&venue_id=&search=&page=&limit=`) |
 | GET | `/api/events/:id` | Publik | Detail lengkap event (termasuk data venue & genre) |
 | POST | `/api/events` | Admin, SuperAdmin | Buat event baru (+ upload banner file) |
 | PUT | `/api/events/:id` | Admin, SuperAdmin | Update event konser (+ ganti banner) |
@@ -272,13 +276,15 @@ Semua endpoint API diawali dengan base path: `/api`
 | GET | `/api/seats?kategori_id=` | Publik (opsional Bearer token) | Daftar kursi per kategori + status (`available`/`locked`/`booked`), validasi tiket aktif, serta flag `locked_by_me` bila pemanggil terautentikasi |
 | POST | `/api/seats/generate` | Admin, SuperAdmin | Generate kursi massal (`{ kategori_id, jumlah, prefix, start_number }`) |
 | POST | `/api/seats/lock` | Customer, Admin, SuperAdmin | Kunci kursi sementara saat proses checkout (`{ seat_ids, minutes }`, otomatis melepas order kadaluwarsa & menolak kursi yang sudah memiliki tiket aktif) |
-| POST | `/api/seats/unlock` | Customer, Admin, SuperAdmin | Buka kunci kursi yang pernah di-lock (`{ seat_ids }`) |
+| POST | `/api/seats/unlock` | Customer, Admin, SuperAdmin | Buka kunci kursi yang pernah di-lock (`{ seat_ids }`; Customer maks 6, Admin/SuperAdmin maks 100) |
+| DELETE | `/api/seats/:id` | Admin, SuperAdmin | Hapus satu kursi berstatus `available` yang belum terikat order/tiket |
+| DELETE | `/api/seats` | Admin, SuperAdmin | Hapus massal kursi `available` (`{ seat_ids }`, mengembalikan `{ deleted, skipped }`) |
 
 ### 🛒 Pesanan / Orders (`/api/orders`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
 | POST | `/api/orders` | Customer, Admin, SuperAdmin | Buat pesanan dari kursi yang terkunci (`{ seat_ids }`) |
-| GET | `/api/orders` | Customer, Admin, SuperAdmin | Daftar pesanan user (Admin melihat semua pesanan) |
+| GET | `/api/orders` | Customer, Admin, SuperAdmin | Daftar pesanan user/admin lengkap dengan `buyer_name`, `nama_event`, `total_tickets` (mendukung `?status=&q=&page=&limit=`) |
 | GET | `/api/orders/:id` | Customer, Admin, SuperAdmin | Detail pesanan, rincian tiket kategori, & daftar kursi |
 | POST | `/api/orders/:id/cancel` | Customer, Admin, SuperAdmin | Batalkan pesanan pending (kuota & kursi dipulihkan) |
 
@@ -289,6 +295,17 @@ Semua endpoint API diawali dengan base path: `/api`
 | GET | `/api/payments/:orderId` | Customer, Admin, SuperAdmin | Cek status pembayaran & sinkronisasi dengan Midtrans |
 | POST | `/api/payments/notification` | Publik | Webhook notifikasi otomatis dari server Midtrans |
 | GET | `/api/payments/needs-refund` | Admin, SuperAdmin | Pembayaran yang uangnya masuk tetapi order sudah expired/batal (perlu refund manual di dashboard Midtrans) |
+| PATCH | `/api/payments/:id/mark-refunded` | Admin, SuperAdmin | Menyelesaikan refund pembayaran (`needs_refund` / late payment); mendukung `mode: "hybrid"` (coba Midtrans Refund API otomatis, mengembalikan `422 requires_manual_fallback` jika tidak didukung) atau `mode: "manual"` + `refund_reference` & `refund_note` |
+
+### 💸 Pengajuan Refund (`/api/refunds`)
+| Method | Endpoint | Akses | Keterangan |
+|---|---|---|---|
+| POST | `/api/refunds` | Customer | Ajukan refund penuh (full order) dengan `{ order_id, reason }`. Syarat: order `paid`, event `upcoming`, ≥ `REFUND_CUTOFF_HOURS` (default 24 jam) sebelum konser, 0 tiket ter-scan, dan belum ada pengajuan `pending` |
+| GET | `/api/refunds` | Customer, Admin, SuperAdmin | Daftar pengajuan refund (Customer hanya milik sendiri; Admin/SuperAdmin semua, mendukung `?status=&q=&page=&limit=`) |
+| GET | `/api/refunds/order/:orderId` | Customer, Admin, SuperAdmin | Status pengajuan refund terakhir untuk satu order |
+| POST | `/api/refunds/:id/cancel` | Customer | Membatalkan pengajuan `pending` milik sendiri; QR Code tiket langsung kembali aktif |
+| POST | `/api/refunds/:id/approve` | Admin, SuperAdmin | Menyetujui refund (`mode: "hybrid"` default mencoba Midtrans Refund API otomatis; bila `412`/`414` mengembalikan `422 requires_manual_fallback: true` untuk dilanjutkan via `mode: "manual"` + `refund_reference` & `admin_note`). Otomatis membatalkan tiket/order & memulihkan kuota + kursi |
+| POST | `/api/refunds/:id/reject` | Admin, SuperAdmin | Menolak pengajuan refund (`admin_note` wajib minimal 3 karakter); QR Code tiket kembali aktif |
 
 ### 🎫 E-Ticket & QR Code (`/api/tickets`)
 | Method | Endpoint | Akses | Keterangan |
@@ -303,9 +320,9 @@ Semua endpoint API diawali dengan base path: `/api`
 | POST | `/api/scanner/check-in` | Scanner, Admin, SuperAdmin | Check-in pengunjung via QR Code (`{ "kode_unik": "TKT-...", "event_id": 1 }` — `event_id` **wajib**; tiket event lain ditolak, order harus berstatus lunas, dan check-in hanya dibuka di jendela waktu sekitar acara) |
 | GET | `/api/scanner/scanned-tickets` | Scanner, Admin, SuperAdmin | Riwayat tiket yang sudah dipindai oleh petugas ini |
 | GET | `/api/scanner/assigned-events` | Scanner | Daftar event yang ditugaskan kepada petugas |
-| GET | `/api/scanner/events/:eventId/scanned` | Scanner, Admin, SuperAdmin | Rekap seluruh tiket yang telah check-in pada event tertentu |
-| GET | `/api/scanner/events/:eventId/assignments` | Admin, SuperAdmin | Daftar Scanner yang ditugaskan pada event |
-| POST | `/api/scanner/events/:eventId/assignments` | Admin, SuperAdmin | Menugaskan Scanner (`{ "scanner_id": 7 }`) ke event |
+| GET | `/api/scanner/events/:eventId/scanned` | Scanner, Admin, SuperAdmin | Rekap seluruh tiket yang telah check-in pada event tertentu (menyertakan `buyer_name`, mendukung `?q=` & `?format=csv`) |
+| GET | `/api/scanner/events/:eventId/assignments` | Admin, SuperAdmin | Daftar Scanner yang ditugaskan pada event beserta `gate_label` & `scanned_count` |
+| POST | `/api/scanner/events/:eventId/assignments` | Admin, SuperAdmin | Menugaskan Scanner (`{ "scanner_id": 7, "gate_label": "Gate VIP" }`) ke event |
 | DELETE | `/api/scanner/events/:eventId/assignments/:scannerId` | Admin, SuperAdmin | Mencabut penugasan Scanner dari event |
 
 ---
@@ -314,14 +331,15 @@ Semua endpoint API diawali dengan base path: `/api`
 
 Untuk melindungi server dari *brute-force* dan serangan *denial-of-service*, sistem menerapkan pembatasan request per IP:
 
-- **Global Limiter**: 100 request / 15 menit
+- **Global Limiter**: 600 request / 15 menit (dapat dikonfigurasi via `RATE_LIMIT_GLOBAL_MAX`; 100 pada `NODE_ENV=test`)
 - **Auth Limiter** (`/api/auth/login`, `/api/auth/register`, `/api/auth/change-password`): 10 request / 15 menit
 - **Seat Lock Limiter** (`/api/seats/lock`): 20 request / 5 menit
 - **Payment Limiter** (`/api/payments/:orderId/create`): 10 request / 5 menit
 - **Seat Generate Limiter** (`/api/seats/generate`): 10 request / 1 jam
 - **Order Creation Limiter** (`POST /api/orders`): 10 request / 5 menit
-- **Upload File Limiter** (Banner event & Foto venue): 5 request / 10 menit
+- **Upload File Limiter** (Banner event & Foto venue): 5 request / 10 menit (khusus `multipart/form-data`, edit teks via JSON tidak dibatasi)
 - **Scanner Check-In Limiter** (`POST /api/scanner/check-in`): 30 request / 1 menit
+- **Refund Submission Limiter** (`POST /api/refunds`): 10 request / 15 menit
 
 > Jika `REDIS_URL` dikonfigurasi, seluruh limiter otomatis memakai `RedisStore` (`rate-limit-redis`) dengan `passOnStoreError: true` agar konsisten di deployment multi-instance tanpa memicu error `500` saat gangguan singkat Redis.
 
@@ -349,7 +367,9 @@ API/
 │       ├── 007_security_hardening.sql
 │       ├── 008_business_rules_and_hardening.sql
 │       ├── 009_scanner_event_assignments.sql
-│       └── 010_add_user_token_version.sql
+│       ├── 010_add_user_token_version.sql
+│       ├── 010_admin_portal_enhancements.sql
+│       └── 011_refund_requests.sql
 ├── controllers/                       # Handler request/response per domain
 │   ├── authController.js
 │   ├── userController.js
@@ -358,6 +378,7 @@ API/
 │   ├── seatsController.js
 │   ├── ordersController.js
 │   ├── paymentsController.js
+│   ├── refundsController.js
 │   ├── ticketController.js
 │   ├── scannerController.js
 │   ├── venuesController.js
@@ -377,6 +398,7 @@ API/
 │   ├── seats.js
 │   ├── orders.js
 │   ├── payments.js
+│   ├── refunds.js
 │   ├── scannerAssignments.js
 │   ├── venues.js
 │   ├── venueTypes.js
@@ -389,6 +411,7 @@ API/
 │   ├── seatRoutes.js
 │   ├── orderRoutes.js
 │   ├── paymentRoutes.js
+│   ├── refundRoutes.js
 │   ├── ticketRoutes.js
 │   ├── scannerRoutes.js
 │   ├── venueRoutes.js
@@ -400,6 +423,7 @@ API/
 │   ├── genreValidator.js
 │   ├── orderValidator.js
 │   ├── paymentValidator.js
+│   ├── refundValidator.js
 │   ├── scannerValidator.js
 │   ├── seatValidator.js
 │   ├── ticketCategoryValidator.js
@@ -422,11 +446,13 @@ API/
 │   ├── setup.js
 │   ├── security/                       # Tes keamanan terisolasi
 │   │   ├── _env.js
+│   │   ├── admin-portal-api.test.js
 │   │   ├── app-hardening.test.js
 │   │   ├── auth-middleware.test.js
 │   │   ├── limits.test.js
 │   │   ├── payment-state.test.js
 │   │   ├── redis-store.test.js
+│   │   ├── refunds.test.js
 │   │   ├── scanner.test.js
 │   │   ├── users-authz.test.js
 │   │   └── webhook.test.js

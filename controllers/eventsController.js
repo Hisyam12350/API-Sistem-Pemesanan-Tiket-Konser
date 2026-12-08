@@ -10,7 +10,20 @@ const EVENT_BUCKET = 'events';
 const eventController = {
   getAllEvents: async (req, res) => {
     try {
-      const result = await Event.getAllEvents();
+      const { status, genre_id, venue_id, search, q, page, limit } = req.query || {};
+      const allowedStatuses = ['upcoming', 'ongoing', 'completed'];
+      if (status !== undefined && status !== '' && !allowedStatuses.includes(String(status).toLowerCase())) {
+        return res.status(400).json({ success: false, message: 'Filter status event tidak valid.' });
+      }
+      const result = await Event.getAllEvents({ status, genre_id, venue_id, search, q, page, limit });
+      if (result && !Array.isArray(result) && Array.isArray(result.rows)) {
+        return res.status(200).json({
+          success: true,
+          message: "Daftar semua event",
+          data: result.rows,
+          pagination: result.pagination
+        });
+      }
       res.status(200).json({ success: true, message: "Daftar semua event", data: result });
     } catch (error) {
       mapError(error, res, 'Error on events');

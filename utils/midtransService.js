@@ -92,6 +92,73 @@ async function cancelTransaction(orderId) {
   return { cancelled: code === '200', data };
 }
 
+// Eksekusi refund penuh via Midtrans Core Refund API (POST /v2/{order_id}/refund).
+// Mengembalikan bentuk terstruktur agar caller dapat membedakan metode bayar yang tidak
+// mendukung refund otomatis di Midtrans/Sandbox (412/414 -> supported: false) dari error jaringan/5xx.
+async function refundTransaction(orderId, { refundKey, amount, reason } = {}) {
+  const serverKey = getServerKey();
+  const auth = Buffer.from(serverKey + ':').toString('base64');
+  const body = {
+    refund_key: refundKey || `RF-${orderId}-${Date.now()}`,
+    reason: reason ? String(reason).slice(0, 250) : 'Customer refund approved by admin'
+  };
+  if (amount !== undefined && amount !== null && Number(amount) > 0) {
+    body.amount = Math.round(Number(amount));
+  }
+
+  let res;
+  try {
+    res = await fetch(`${apiBaseUrl()}/${encodeURIComponent(orderId)}/refund`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Basic ${auth}`
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch (netErr) {
+    return {
+      ok: false,
+      supported: true,
+      statusCode: 502,
+      message: netErr && netErr.message ? netErr.message : 'Gagal menghubungi Midtrans Refund API.'
+    };
+  }
+
+  const data = await res.json().catch(() => ({}));
+  const statusCode = String(data && data.status_code ? data.status_code : res.status);
+  const statusMessage =
+    (data && (data.status_message || (Array.isArray(data.error_messages) ? data.error_messages.join(', ') : data.message))) ||
+    'Respons Midtrans Refund tidak dikenal.';
+
+  if (res.ok && statusCode === '200') {
+    return {
+      ok: true,
+      supported: true,
+      statusCode,
+      refundKey: data.refund_key || body.refund_key,
+      data
+    };
+  }
+
+  // 412 (Transaction cannot be modified/refunded), 414 (Refund not supported for payment type),
+  // atau 404 di sandbox -> tandai supported: false agar Admin dapat melanjutkan via fallback manual.
+  const unsupportedCodes = new Set(['412', '414', '404', '406']);
+  const isUnsupported =
+    unsupportedCodes.has(statusCode) ||
+    /cannot be refunded|not supported|does not support refund/i.test(String(statusMessage));
+
+  return {
+    ok: false,
+    supported: !isUnsupported,
+    statusCode,
+    message: statusMessage,
+    data
+  };
+}
+
 // Spesifikasi Midtrans: SHA512(order_id + status_code + gross_amount + ServerKey)
 // - gross_amount dipakai PERSIS seperti string yang diterima dari Midtrans (mis. "10000.00").
 // - Perbandingan memakai timingSafeEqual agar tidak bocor lewat selisih waktu.
@@ -153,4 +220,4 @@ function mapStatus(transaction_status, fraud_status) {
   }
 }
 
-module.exports = { createTransaction, getTransactionStatus, cancelTransaction, verifySignature, mapStatus, isProduction };
+module.exports = { createTransaction, getTransactionStatus, cancelTransaction, refundTransaction, verifySignature, mapStatus, isProduction };
