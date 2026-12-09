@@ -87,7 +87,7 @@ const layoutZoneItemSchema = z.object({
 });
 
 const venueIdParamSchema = z.object({
-  id: strictPositiveInt('ID venue')
+  id: strictPositiveInt('ID venue', MAX_PG_INT)
 });
 
 const createVenueSchema = z.object({
@@ -142,5 +142,7 @@ module.exports = {
   createVenueSchema,
   updateVenueSchema,
   isValidHttpUrl,
+  emptyStringToNull,
+  strictPositiveInt,
   MAX_PG_INT
 };

@@ -49,9 +49,9 @@ Backend REST API untuk sistem **pemesanan tiket konser** — dibangun dengan **N
 |---|---|
 | `users` | Data akun pengguna, password ter-hash (`scrypt`/legacy `bcrypt`), `token_version` revokasi sesi, dan role |
 | `events` | Data event konser (`venue_id`, `genre_id`, banner, waktu, deskripsi) |
-| `venue_types` | Master tipe tempat (Stadion, Indoor, Outdoor, Lapangan) |
+| `venue_types` | Master tipe tempat (Stadion, Indoor, Outdoor, Lapangan) lengkap dengan `deskripsi`, `ikon` slug, `updated_at`, & unique index case-insensitive |
 | `venues` | Tempat konser (nama venue, alamat, kota, kapasitas, foto, opsional `jumlah_gerbang`, `denah_url`, `layout_zones`) |
-| `genres` | Master genre musik konser (Rock, Pop, Jazz, Dangdut, dll.) |
+| `genres` | Master genre musik konser (Rock, Pop, Jazz, Dangdut, dll.) lengkap dengan `deskripsi`, `updated_at`, & unique index case-insensitive |
 | `ticket_categories` | Kategori tiket per event (VIP, Festival, Cat 1, dll.) + kuota total & tersedia |
 | `seats` | Kursi per kategori + status (`available`, `locked`, `booked`), `locked_by`, `locked_until` |
 | `orders` | Pesanan tiket (`cutsomer_id`, status, total bayar, batas waktu bayar) |
@@ -104,6 +104,8 @@ npm install
    - `config/migrations/010_add_user_token_version.sql` — **wajib** untuk revokasi JWT berbasis `token_version` (termasuk trigger atomik saat password berubah). Jalankan **sebelum** men-deploy kode backend terbaru.
    - `config/migrations/011_refund_requests.sql` — **wajib** untuk fitur Refund end-to-end: membuat tabel `refund_requests` (dengan partial unique index 1 pengajuan `pending` per order + RLS aktif) dan menambah kolom audit refund (`refunded_at`, `refunded_by`, `refund_reference`, `refund_note`) pada `payments`. Jalankan **sebelum** men-deploy kode backend terbaru.
    - `config/migrations/012_venue_facility_metadata.sql` — opsional (dengan fallback aman `42703`/`PGRST204`): menambah kolom `jumlah_gerbang`, `denah_url`, `layout_zones` pada `venues` serta index `idx_events_venue_status_waktu` untuk mempercepat agregasi `linked_event_count` & `active_event`.
+   - `config/migrations/013_master_data_updated_at.sql` — menambah kolom `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` (backfill dari `created_at`) + trigger `BEFORE UPDATE` (`set_master_data_updated_at`, `search_path` terkunci) pada `genres` dan `venue_types` (API dilengkapi fallback aman `42703`/`PGRST204`).
+   - `config/migrations/014_master_data_constraints_and_restrict.sql` — mengubah FK `events.genre_id` ke `ON DELETE RESTRICT` (+ index `idx_events_genre_id`), memvalidasi tidak ada duplikat eksisting beda kapitalisasi (`RAISE EXCEPTION`), dan menambah unique index case-insensitive `uq_genres_nama_lower` & `uq_venue_types_nama_lower`.
 4. Buka menu **Storage** di dashboard Supabase → pastikan terdapat 2 **Public Bucket** berikut untuk fitur unggah gambar:
    - **`events`** (Public) — tempat penyimpanan gambar banner konser (`banners/...`).
    - **`venues`** (Public) — tempat penyimpanan foto tempat konser (`venues/...`).
@@ -231,9 +233,11 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 🏟️ Tipe Tempat (`/api/venue-types`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/venue-types` | Publik | Daftar tipe venue (Stadion, Indoor, Outdoor, Lapangan) |
-| POST | `/api/venue-types` | Admin, SuperAdmin | Menambah tipe venue baru |
-| DELETE | `/api/venue-types/:id` | Admin, SuperAdmin | Menghapus tipe venue (dicegah bila masih dipakai) |
+| GET | `/api/venue-types` | Publik | Daftar tipe venue beserta `venue_count` (`LEFT JOIN venues`) dan `updated_at` |
+| GET | `/api/venue-types/:id` | Publik | Detail tipe venue beserta `venue_count` dan `updated_at` (validasi `:id` integer `INT4`) |
+| POST | `/api/venue-types` | Admin, SuperAdmin | Menambah tipe venue (`nama_tipe`, opsional `deskripsi` ≤ 500 & `ikon` slug `^[a-z0-9-]+$` ≤ 50; duplikat beda kapitalisasi ditolak `409`) |
+| PUT | `/api/venue-types/:id` | Admin, SuperAdmin | Update tipe venue (menolak body kosong `{}` `400`, duplikat beda kapitalisasi `409`, mengizinkan ubah kapitalisasi baris sendiri, menormalisasi `""` → `null`) |
+| DELETE | `/api/venue-types/:id` | Admin, SuperAdmin | Menghapus tipe venue (dicegah `409` bila masih dipakai venue) |
 
 ### 📍 Tempat Konser / Venues (`/api/venues`)
 | Method | Endpoint | Akses | Keterangan |
@@ -248,11 +252,11 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 🎵 Genre Musik (`/api/genres`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/genres` | Publik | Daftar genre musik konser |
-| GET | `/api/genres/:id` | Publik | Detail genre |
-| POST | `/api/genres` | Admin, SuperAdmin | Tambah genre musik baru |
-| PUT | `/api/genres/:id` | Admin, SuperAdmin | Update data genre |
-| DELETE | `/api/genres/:id` | Admin, SuperAdmin | Hapus genre musik |
+| GET | `/api/genres` | Publik | Daftar genre musik konser beserta `event_count` (`LEFT JOIN events`) dan `updated_at` |
+| GET | `/api/genres/:id` | Publik | Detail genre beserta `event_count` dan `updated_at` (validasi `:id` integer `INT4`) |
+| POST | `/api/genres` | Admin, SuperAdmin | Tambah genre musik baru (`nama_genre` trim, opsional `deskripsi` ≤ 500 `"" -> null`; duplikat beda kapitalisasi ditolak `409`) |
+| PUT | `/api/genres/:id` | Admin, SuperAdmin | Update data genre (menolak body kosong `{}` `400`, duplikat beda kapitalisasi `409`, mengizinkan ubah kapitalisasi baris sendiri) |
+| DELETE | `/api/genres/:id` | Admin, SuperAdmin | Hapus genre musik (dicegah `409` via guard aplikasi & FK `ON DELETE RESTRICT` bila masih dipakai event) |
 
 ### 🎤 Event Konser (`/api/events`)
 | Method | Endpoint | Akses | Keterangan |
@@ -372,7 +376,9 @@ API/
 │       ├── 010_add_user_token_version.sql
 │       ├── 010_admin_portal_enhancements.sql
 │       ├── 011_refund_requests.sql
-│       └── 012_venue_facility_metadata.sql
+│       ├── 012_venue_facility_metadata.sql
+│       ├── 013_master_data_updated_at.sql
+│       └── 014_master_data_constraints_and_restrict.sql
 ├── controllers/                       # Handler request/response per domain
 │   ├── authController.js
 │   ├── userController.js
@@ -431,6 +437,7 @@ API/
 │   ├── seatValidator.js
 │   ├── ticketCategoryValidator.js
 │   ├── userValidator.js
+│   ├── venueTypeValidator.js
 │   └── venueValidator.js
 ├── utils/                             # Helper & utilitas
 │   ├── httpError.js                    # Pemetaan error API tanpa detail internal
@@ -453,6 +460,7 @@ API/
 │   │   ├── app-hardening.test.js
 │   │   ├── auth-middleware.test.js
 │   │   ├── limits.test.js
+│   │   ├── master-data.test.js
 │   │   ├── payment-state.test.js
 │   │   ├── redis-store.test.js
 │   │   ├── refunds.test.js

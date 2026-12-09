@@ -55,6 +55,8 @@ Di **Supabase SQL Editor**, pastikan file migrasi telah dieksekusi berurutan:
 - `config/migrations/010_admin_portal_enhancements.sql` (kolom `tipe_kursi`, `deskripsi_gate`, `gate_label`, dan index Portal Admin)
 - `config/migrations/011_refund_requests.sql` (wajib untuk tabel `refund_requests` dan kolom audit refund pada `payments`)
 - `config/migrations/012_venue_facility_metadata.sql` (opsional: kolom `jumlah_gerbang`, `denah_url`, `layout_zones` pada `venues` dan index event per venue)
+- `config/migrations/013_master_data_updated_at.sql` (kolom `updated_at` + trigger `BEFORE UPDATE` pada `genres` & `venue_types`, dilengkapi fallback aman `42703`/`PGRST204`)
+- `config/migrations/014_master_data_constraints_and_restrict.sql` (ubah FK `events.genre_id` ke `ON DELETE RESTRICT` + index `idx_events_genre_id` & unique index case-insensitive `uq_genres_nama_lower` / `uq_venue_types_nama_lower`)
 
 Pastikan pula di menu **Supabase Storage** sudah tersedia 2 bucket berstatus **Public**:
 - `events` (untuk upload banner konser via `POST`/`PUT /api/events`)
@@ -76,8 +78,25 @@ curl -X POST http://localhost:5000/api/auth/login \
 
 ---
 
-### 2.2 Buat Genre Musik (Opsional)
+### 2.2 Kelola Master Data (Tipe Tempat & Genre Musik)
 ```bash
+# Lihat daftar tipe tempat (termasuk venue_count & updated_at)
+curl -X GET http://localhost:5000/api/venue-types
+
+# Tambah & ubah tipe tempat (ikon wajib slug huruf kecil/angka/tanda hubung)
+curl -X POST http://localhost:5000/api/venue-types \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"nama_tipe":"Ballroom","deskripsi":"Aula hotel berkapasitas menengah","ikon":"building-2"}'
+
+curl -X PUT http://localhost:5000/api/venue-types/1 \
+  -H "Authorization: Bearer <TOKEN_ADMIN>" \
+  -H "Content-Type: application/json" \
+  -d '{"deskripsi":"Stadion terbuka berkapasitas besar","ikon":"stadium"}'
+
+# Lihat daftar genre (termasuk event_count & updated_at) & tambah genre baru
+curl -X GET http://localhost:5000/api/genres
+
 curl -X POST http://localhost:5000/api/genres \
   -H "Authorization: Bearer <TOKEN_ADMIN>" \
   -H "Content-Type: application/json" \
@@ -650,6 +669,10 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | **URL Gambar/Denah Venue Berprotokol Berbahaya** | `POST /api/venues` dengan `gambar_url: "javascript:alert(1)"` atau `denah_url: "ftp://..."` | `400 Bad Request` (hanya `http://` dan `https://` yang diterima) |
 | **Kapasitas Boolean / Overflow INT4 / ID Venue Non-Angka** | `POST /api/venues` dengan `kapasitas: true` / `2147483648` atau `GET /api/venues/abc` | `400 Bad Request` |
 | **Multipart Kosong (`kapasitas=""`, `kota=""`, `gambar_url=""`)** | `PUT /api/venues/:id` via `multipart/form-data` | `200 OK`, tersimpan `null` (bukan `""`) dan file foto lama di bucket `venues` dibersihkan |
+| **Duplikat Beda Kapitalisasi Master Data** | `POST /api/genres` dengan `{"nama_genre":"pop"}` saat `"Pop"` sudah ada (atau `"stadion"` di `/api/venue-types`) | `409 Conflict` (dicegah guard aplikasi & unique index `LOWER(TRIM(...))`) |
+| **Hapus Genre Masih Dipakai Event** | `DELETE /api/genres/:id` untuk genre dengan `event_count > 0` | `409 Conflict` (dicegah guard aplikasi & FK `events.genre_id ON DELETE RESTRICT`) |
+| **Body Kosong `{}` pada Update Master Data** | `PUT /api/genres/1` atau `PUT /api/venue-types/1` dengan `{}` atau `{ "foo": "bar" }` | `400 Bad Request` (`message` menampilkan pesan `formErrors` *"Minimal satu field ... harus diisi untuk diperbarui."*) |
+| **Ikon Slug Invalid / `:id` Overflow INT4 pada Master Data** | `POST /api/venue-types` dengan `ikon: "Trophy!"` atau `GET /api/genres/2147483648` | `400 Bad Request` |
 
 ---
 
@@ -666,13 +689,13 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | `/api/users/:id` | GET | Admin, SuperAdmin | Detail data pengguna |
 | `/api/users/:id` | PUT | Customer, Admin, SuperAdmin | Update pengguna (tanpa ganti password sendiri; reset password akun lain oleh Admin/SuperAdmin mencabut JWT lama target) |
 | `/api/users/:id` | DELETE | SuperAdmin | Hapus akun pengguna |
-| `/api/venue-types` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar & tambah master tipe tempat konser |
-| `/api/venue-types/:id` | DELETE | Admin, SuperAdmin | Hapus tipe tempat konser |
+| `/api/venue-types` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar (termasuk `venue_count` & `updated_at`) & tambah master tipe tempat konser |
+| `/api/venue-types/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update (`nama_tipe`, `deskripsi`, `ikon` slug), & hapus tipe tempat konser (`409` bila masih dipakai venue) |
 | `/api/venues` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog venue ter-enrich (`venue_types`, `linked_event_count`, `active_event`, cari ID) & tambah venue (+ upload `gambar` / `gambar_url` / gerbang & denah) |
 | `/api/venues/summary` | GET | Publik | Ringkasan agregat KPI tipe venue (`by_type` + `sample_names`), `total_venues`, `max_capacity`, dan daftar `cities` unik |
 | `/api/venues/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail ter-enrich, update (termasuk hapus foto via `gambar_url: null`/kosong), & hapus tempat konser |
-| `/api/genres` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar & tambah genre musik |
-| `/api/genres/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update, & hapus genre musik |
+| `/api/genres` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar (termasuk `event_count` & `updated_at`) & tambah genre musik |
+| `/api/genres/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update, & hapus genre musik (`409` bila masih dipakai event) |
 | `/api/events` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog & buat event konser (+ upload `banner`) |
 | `/api/events/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update, & hapus event konser |
 | `/api/ticket-categories` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar (`?event_id=`) & buat kategori tiket |

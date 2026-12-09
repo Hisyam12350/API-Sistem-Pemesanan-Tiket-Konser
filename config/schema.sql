@@ -31,7 +31,8 @@ CREATE TABLE venue_types (
   nama_tipe TEXT UNIQUE NOT NULL,
   deskripsi TEXT,
   ikon TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Master genre musik konser
@@ -39,7 +40,8 @@ CREATE TABLE genres (
   id BIGSERIAL PRIMARY KEY,
   nama_genre TEXT UNIQUE NOT NULL,
   deskripsi TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Seed genre dasar
@@ -77,7 +79,7 @@ CREATE TABLE events (
   banner_url TEXT,
   status event_status DEFAULT 'upcoming',
   venue_id INT8 REFERENCES venues(id) ON DELETE RESTRICT,
-  genre_id INT8 REFERENCES genres(id) ON DELETE SET NULL,
+  genre_id INT8 REFERENCES genres(id) ON DELETE RESTRICT,
   deskripsi TEXT,
   detail_lokasi TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
@@ -281,6 +283,27 @@ AFTER UPDATE ON orders
 FOR EACH ROW
 EXECUTE FUNCTION kembalikan_kuota_batal();
 
+CREATE OR REPLACE FUNCTION set_master_data_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  NEW.updated_at := NOW();
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_genres_set_updated_at
+BEFORE UPDATE ON genres
+FOR EACH ROW
+EXECUTE FUNCTION set_master_data_updated_at();
+
+CREATE TRIGGER trg_venue_types_set_updated_at
+BEFORE UPDATE ON venue_types
+FOR EACH ROW
+EXECUTE FUNCTION set_master_data_updated_at();
+
 -- ====================================================================
 
 -- Index untuk performa query
@@ -300,10 +323,15 @@ INSERT INTO venue_types (nama_tipe, deskripsi, ikon) VALUES
   ('Lapangan', 'Lapangan olahraga atau area terbuka dengan panggung sementara', 'flag')
 ON CONFLICT (nama_tipe) DO NOTHING;
 
+-- Index unique case-insensitive master data
+CREATE UNIQUE INDEX IF NOT EXISTS uq_genres_nama_lower ON genres (LOWER(TRIM(nama_genre)));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_venue_types_nama_lower ON venue_types (LOWER(TRIM(nama_tipe)));
+
 -- Index venue: filter kategori + search + join
 CREATE INDEX IF NOT EXISTS idx_venues_type_id ON venues(venue_type_id);
 CREATE INDEX IF NOT EXISTS idx_venues_kota ON venues(kota);
 CREATE INDEX IF NOT EXISTS idx_events_venue_id ON events(venue_id);
+CREATE INDEX IF NOT EXISTS idx_events_genre_id ON events(genre_id);
 CREATE INDEX IF NOT EXISTS idx_events_venue_status_waktu ON events(venue_id, status, waktu_event ASC) WHERE venue_id IS NOT NULL;
 
 -- Index trigram agar search ILIKE tetap cepat saat data banyak
