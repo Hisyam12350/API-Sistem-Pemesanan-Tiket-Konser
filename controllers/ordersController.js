@@ -43,7 +43,8 @@ const ordersController = {
 
   getOrderById: async (req, res) => {
     try {
-      const result = await Order.getOrderById(req.params.id, req.user.id, req.user.role);
+      const orderId = req.validated && req.validated.id !== undefined ? req.validated.id : req.params.id;
+      const result = await Order.getOrderById(orderId, req.user.id, req.user.role);
       if (!result) {
         return res.status(404).json({ success: false, message: 'Order tidak ditemukan.' });
       }
@@ -55,7 +56,8 @@ const ordersController = {
 
   cancelOrder: async (req, res) => {
     try {
-      const result = await Order.cancelOrder(req.params.id, req.user.id, req.user.role);
+      const orderId = req.validated && req.validated.id !== undefined ? req.validated.id : req.params.id;
+      const result = await Order.cancelOrder(orderId, req.user.id, req.user.role);
 
       // Setelah order batal: tutup transaksi Midtrans yang masih menggantung supaya pembeli tidak bisa
       // membayar order yang sudah dibatalkan. Best-effort: kegagalan hanya dicatat. Jika tetap ada

@@ -3,7 +3,11 @@ const router = express.Router();
 const paymentsController = require('../controllers/paymentsController');
 const { verifyToken, authorizeRoles } = require('../middleware/authMiddleware');
 const { validate } = require('../middleware/validationMiddleware');
-const { createPaymentSchema } = require('../validators/paymentValidator');
+const {
+  paymentIdParamSchema,
+  paymentOrderIdParamSchema,
+  createPaymentSchema
+} = require('../validators/paymentValidator');
 
 // Public webhook (must be before /:orderId to avoid capture)
 router.post('/notification', paymentsController.notification);
@@ -21,6 +25,7 @@ router.patch(
   '/:id/mark-refunded',
   verifyToken,
   authorizeRoles('Admin', 'SuperAdmin'),
+  validate(paymentIdParamSchema, 'params'),
   paymentsController.markRefunded
 );
 
@@ -28,6 +33,7 @@ router.post(
   '/:orderId/create',
   verifyToken,
   authorizeRoles('Customer', 'Admin', 'SuperAdmin'),
+  validate(paymentOrderIdParamSchema, 'params'),
   validate(createPaymentSchema),
   paymentsController.createPayment
 );
@@ -36,6 +42,7 @@ router.get(
   '/:orderId',
   verifyToken,
   authorizeRoles('Customer', 'Admin', 'SuperAdmin'),
+  validate(paymentOrderIdParamSchema, 'params'),
   paymentsController.getPayment
 );
 

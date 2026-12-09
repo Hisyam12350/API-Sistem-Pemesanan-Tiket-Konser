@@ -6,10 +6,23 @@ const { logger } = require('../utils/logger.js');
 const { mapError } = require('../utils/httpError.js');
 const pool = require('../config/db.js');
 
+// Ambil & sanitasi kanal bayar aktual dari Midtrans (mis. 'qris', 'gopay', 'bank_transfer', 'credit_card').
+function extractPaymentMethod(midtransData) {
+  if (!midtransData || typeof midtransData.payment_type !== 'string') return null;
+  const cleaned = midtransData.payment_type.trim().toLowerCase();
+  if (!cleaned || cleaned.length > 50 || !/^[a-z0-9_-]+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function withPaymentMethod(fields, midtransData) {
+  const method = extractPaymentMethod(midtransData);
+  return method ? { ...fields, payment_method: method } : fields;
+}
+
 const paymentsController = {
   createPayment: async (req, res) => {
     try {
-      const orderId = req.params.orderId;
+      const orderId = req.validated && req.validated.orderId !== undefined ? req.validated.orderId : req.params.orderId;
       const result = await Order.getOrderById(orderId, req.user.id, req.user.role);
       if (!result) {
         return res.status(404).json({ success: false, message: 'Order tidak ditemukan.' });
@@ -217,13 +230,13 @@ const paymentsController = {
         if (result.outcome === 'late') {
           // Uang sudah masuk tapi order sudah expired/cancelled dan kursi sudah dilepas.
           // Tandai needs_refund supaya admin bisa melihatnya di GET /api/payments/needs-refund.
-          await Payment.updatePayment(payment.id, { status: 'success', needs_refund: true });
+          await Payment.updatePayment(payment.id, withPaymentMethod({ status: 'success', needs_refund: true }, midtransData));
           logger.error(
             { order_id, orderId: order.id, order_status: result.order_status },
             '[MIDTRANS_WEBHOOK] PEMBAYARAN TERLAMBAT: order sudah tidak aktif. Perlu refund manual.'
           );
         } else {
-          await Payment.updatePayment(payment.id, { status: 'success' });
+          await Payment.updatePayment(payment.id, withPaymentMethod({ status: 'success' }, midtransData));
         }
         return res.status(200).json({ success: true, message: 'Notifikasi diproses.' });
       }
@@ -231,7 +244,7 @@ const paymentsController = {
       if (newStatus === 'refunded') {
         // Refund/chargeback penuh: batalkan tiket & order (kuota + kursi kembali), tandai payment refunded.
         const refund = await Payment.refundOrder(order.id);
-        await Payment.updatePayment(payment.id, { status: 'refunded', needs_refund: false });
+        await Payment.updatePayment(payment.id, withPaymentMethod({ status: 'refunded', needs_refund: false }, midtransData));
         logger.warn({ order_id, orderId: order.id, ...refund }, '[MIDTRANS_WEBHOOK] refund/chargeback diproses');
         if (refund.already_scanned_tickets > 0) {
           logger.error({ order_id, orderId: order.id, scanned: refund.already_scanned_tickets }, '[MIDTRANS_WEBHOOK] refund untuk order yang tiketnya sudah dipindai, periksa manual');
@@ -252,12 +265,15 @@ const paymentsController = {
       }
 
       if (newStatus === 'pending') {
-        await Payment.updatePayment(payment.id, { status: 'pending' });
+        await Payment.updatePayment(payment.id, withPaymentMethod({ status: 'pending' }, midtransData));
       } else {
         // expired / failed / cancelled
         const target = newStatus === 'expired' ? 'expired' : 'cancelled';
         await Payment.markOrderClosedIfPending(order.id, target);
-        await Payment.updatePayment(payment.id, { status: newStatus === 'expired' ? 'expired' : 'failed' });
+        await Payment.updatePayment(
+          payment.id,
+          withPaymentMethod({ status: newStatus === 'expired' ? 'expired' : 'failed' }, midtransData)
+        );
       }
 
       return res.status(200).json({ success: true, message: 'Notifikasi diproses.' });
@@ -271,8 +287,24 @@ const paymentsController = {
   // Pembayaran yang uangnya sudah masuk tetapi order-nya sudah expired/cancelled (bayar terlambat).
   listNeedsRefund: async (req, res) => {
     try {
-      const data = await Payment.listNeedsRefund();
-      return res.status(200).json({ success: true, message: 'Daftar pembayaran yang perlu di-refund.', data });
+      const { q, page, limit } = req.query || {};
+      if (typeof q === 'string' && q.trim().length > 200) {
+        return res.status(400).json({ success: false, message: 'Kata kunci pencarian maksimal 200 karakter.' });
+      }
+      const result = await Payment.listNeedsRefund({ q, page, limit });
+      if (result && !Array.isArray(result) && Array.isArray(result.rows)) {
+        return res.status(200).json({
+          success: true,
+          message: 'Daftar pembayaran yang perlu di-refund.',
+          data: result.rows,
+          pagination: result.pagination
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        message: 'Daftar pembayaran yang perlu di-refund.',
+        data: result
+      });
     } catch (error) {
       mapError(error, res, 'Error on listNeedsRefund');
     }
@@ -283,7 +315,7 @@ const paymentsController = {
   // Midtrans Refund API lebih dulu) maupun 'manual' (pencatatan manual + referensi/catatan audit).
   markRefunded: async (req, res) => {
     try {
-      const paymentId = Number(req.params.id);
+      const paymentId = req.validated && req.validated.id !== undefined ? req.validated.id : Number(req.params.id);
       if (!Number.isInteger(paymentId) || paymentId <= 0) {
         return res.status(400).json({ success: false, message: 'ID pembayaran tidak valid.' });
       }
@@ -383,45 +415,181 @@ const paymentsController = {
 
   getPayment: async (req, res) => {
     try {
-      const orderId = req.params.orderId;
+      const orderId = req.validated && req.validated.orderId !== undefined ? req.validated.orderId : req.params.orderId;
       const result = await Order.getOrderById(orderId, req.user.id, req.user.role);
       if (!result) {
         return res.status(404).json({ success: false, message: 'Order tidak ditemukan.' });
       }
       let payments = await Payment.findByOrderId(orderId);
 
-      // Auto-sync dengan Midtrans jika status masih pending
-      if (result.order.status_order === 'pending') {
-        const pendingPayment = payments.find(p => p.status === 'pending' && p.transaction_id);
-        if (pendingPayment) {
-          try {
-            const midtransData = await getTransactionStatus(pendingPayment.transaction_id);
+      // Auto-sync dengan Midtrans:
+      // 1. Payment 'success' pada order 'paid' atau yang masih bertanda needs_refund=true (deteksi refund/chargeback manual di Midtrans).
+      // 2. Payment 'pending' pada order 'pending' maupun 'expired'/'cancelled' (deteksi settlement, late payment, expire/cancel/deny, atau refund).
+      const targetPayment =
+        payments.find(
+          (p) => p.status === 'success' && p.transaction_id && (result.order.status_order === 'paid' || p.needs_refund)
+        ) ||
+        payments.find((p) => p.status === 'pending' && p.transaction_id);
+
+      if (targetPayment) {
+        try {
+          const midtransData = await getTransactionStatus(targetPayment.transaction_id);
+          if (!midtransData || midtransData.order_id !== targetPayment.transaction_id) {
+            logger.warn(
+              { orderId, transactionId: targetPayment.transaction_id, midtransOrderId: midtransData && midtransData.order_id },
+              '[GET_PAYMENT_SYNC] order_id dari Midtrans tidak cocok, sinkronisasi dilewati'
+            );
+          } else {
             const newStatus = mapStatus(midtransData.transaction_status, midtransData.fraud_status);
-            if (newStatus === 'success' && Number(midtransData.gross_amount) === Number(result.order.total_pembayaran)) {
-              // Sama persis dengan jalur webhook: atomik, idempoten, aman bila berjalan bersamaan.
-              const settled = await Payment.settleOrderPaid(result.order.id);
-              if (settled.outcome === 'late') {
-                await Payment.updatePayment(pendingPayment.id, { status: 'success', needs_refund: true });
-                logger.error({ orderId: result.order.id }, '[GET_PAYMENT_SYNC] PEMBAYARAN TERLAMBAT: perlu refund manual');
-              } else {
-                await Payment.updatePayment(pendingPayment.id, { status: 'success' });
+            const refreshOnConcurrentChange = async () => {
+              payments = await Payment.findByOrderId(orderId);
+              const refreshed = await Order.getOrderById(orderId, req.user.id, req.user.role);
+              if (refreshed && refreshed.order) {
+                result.order = refreshed.order;
               }
-              pendingPayment.status = 'success';
-              if (settled.outcome === 'paid' || settled.outcome === 'already_paid') {
-                result.order.status_order = 'paid';
+            };
+            const applyPaymentUpdate = async (updatedRow, fallbackFields) => {
+              if (updatedRow === undefined) {
+                await refreshOnConcurrentChange();
+                return false;
+              }
+              if (updatedRow && updatedRow.status) {
+                Object.assign(targetPayment, updatedRow);
+              } else {
+                Object.assign(targetPayment, fallbackFields);
+              }
+              return true;
+            };
+
+            if (newStatus === 'refunded') {
+              const amountMatches =
+                midtransData.gross_amount === undefined ||
+                midtransData.gross_amount === null ||
+                Number(midtransData.gross_amount) === Number(result.order.total_pembayaran);
+              if (!amountMatches) {
+                logger.error(
+                  { orderId, transactionId: targetPayment.transaction_id, midtrans_amount: midtransData.gross_amount, order_total: result.order.total_pembayaran },
+                  '[GET_PAYMENT_SYNC] gross_amount refund tidak cocok dengan total order'
+                );
+              } else {
+                const refund = await Payment.refundOrder(result.order.id);
+                if (refund && refund.outcome !== 'not_found') {
+                  const refundUpdates = withPaymentMethod({ status: 'refunded', needs_refund: false }, midtransData);
+                  const updated = await Payment.updatePayment(targetPayment.id, refundUpdates);
+                  const applied = await applyPaymentUpdate(updated, refundUpdates);
+                  if (applied) {
+                    if (
+                      refund.outcome === 'refunded' ||
+                      (refund.outcome === 'order_not_paid' && refund.order_status === 'pending')
+                    ) {
+                      result.order.status_order = 'cancelled';
+                    } else if (refund.order_status) {
+                      result.order.status_order = refund.order_status;
+                    }
+                  }
+                  logger.warn(
+                    { orderId: result.order.id, transactionId: targetPayment.transaction_id, ...refund },
+                    '[GET_PAYMENT_SYNC] refund/chargeback disinkronkan dari Midtrans'
+                  );
+                  if (refund.already_scanned_tickets > 0) {
+                    logger.error(
+                      { orderId: result.order.id, scanned: refund.already_scanned_tickets },
+                      '[GET_PAYMENT_SYNC] refund untuk order yang tiketnya sudah dipindai, periksa manual'
+                    );
+                  }
+                }
+              }
+            } else if (newStatus === 'partial_refund') {
+              logger.error(
+                { orderId: result.order.id, transactionId: targetPayment.transaction_id },
+                '[GET_PAYMENT_SYNC] refund PARSIAL terdeteksi di Midtrans, perlu penanganan manual'
+              );
+            } else if (targetPayment.status === 'pending') {
+              if (newStatus === 'success') {
+                if (Number(midtransData.gross_amount) !== Number(result.order.total_pembayaran)) {
+                  logger.error(
+                    { orderId, transactionId: targetPayment.transaction_id, midtrans_amount: midtransData.gross_amount, order_total: result.order.total_pembayaran },
+                    '[GET_PAYMENT_SYNC] gross_amount settlement tidak cocok dengan total order'
+                  );
+                } else {
+                  // Sama persis dengan jalur webhook: atomik, idempoten, aman bila berjalan bersamaan.
+                  const settled = await Payment.settleOrderPaid(result.order.id);
+                  if (settled.outcome === 'late') {
+                    const lateUpdates = withPaymentMethod({ status: 'success', needs_refund: true }, midtransData);
+                    const updated = await Payment.updatePayment(targetPayment.id, lateUpdates);
+                    const applied = await applyPaymentUpdate(updated, lateUpdates);
+                    if (applied && settled.order_status) {
+                      result.order.status_order = settled.order_status;
+                    }
+                    logger.error(
+                      { orderId: result.order.id, order_status: settled.order_status },
+                      '[GET_PAYMENT_SYNC] PEMBAYARAN TERLAMBAT: perlu refund manual'
+                    );
+                  } else if (settled.outcome === 'paid' || settled.outcome === 'already_paid') {
+                    const paidUpdates = withPaymentMethod({ status: 'success' }, midtransData);
+                    const updated = await Payment.updatePayment(targetPayment.id, paidUpdates);
+                    const applied = await applyPaymentUpdate(updated, paidUpdates);
+                    if (applied) {
+                      result.order.status_order = 'paid';
+                    }
+                  }
+                }
+              } else if (newStatus === 'expired' || newStatus === 'cancelled' || newStatus === 'failed') {
+                const targetOrderStatus = newStatus === 'expired' ? 'expired' : 'cancelled';
+                const targetPaymentStatus = newStatus === 'expired' ? 'expired' : 'failed';
+                const closed = await Payment.markOrderClosedIfPending(result.order.id, targetOrderStatus);
+                const closedUpdates = withPaymentMethod({ status: targetPaymentStatus }, midtransData);
+                const updated = await Payment.updatePayment(targetPayment.id, closedUpdates);
+                const applied = await applyPaymentUpdate(updated, closedUpdates);
+                if (applied) {
+                  if (closed) {
+                    result.order.status_order = targetOrderStatus;
+                  } else if (result.order.status_order === 'pending') {
+                    // Order berubah secara konkuren sebelum markOrderClosedIfPending -> muat ulang agar tidak basi
+                    const refreshed = await Order.getOrderById(orderId, req.user.id, req.user.role);
+                    if (refreshed && refreshed.order) {
+                      result.order = refreshed.order;
+                    }
+                  }
+                }
+              } else if (newStatus === 'pending') {
+                const detectedMethod = extractPaymentMethod(midtransData);
+                if (detectedMethod && targetPayment.payment_method !== detectedMethod) {
+                  const pendingUpdates = { status: 'pending', payment_method: detectedMethod };
+                  const updated = await Payment.updatePayment(targetPayment.id, pendingUpdates);
+                  await applyPaymentUpdate(updated, pendingUpdates);
+                }
+              }
+            } else if (targetPayment.status === 'success' && newStatus === 'success') {
+              // Backfill payment_method aktual (mis. 'midtrans_snap'/null -> 'qris') untuk order paid/needs_refund lama
+              const detectedMethod = extractPaymentMethod(midtransData);
+              if (detectedMethod && (!targetPayment.payment_method || targetPayment.payment_method === 'midtrans_snap')) {
+                const methodUpdates = { status: 'success', payment_method: detectedMethod };
+                const updated = await Payment.updatePayment(targetPayment.id, methodUpdates);
+                await applyPaymentUpdate(updated, methodUpdates);
               }
             }
-          } catch (syncErr) {
-            logger.warn({ err: syncErr.message, orderId }, '[GET_PAYMENT_SYNC] sinkronisasi Midtrans dilewati/gagal');
+            // Jika targetPayment.status === 'success' dan newStatus bukan 'refunded'/'partial_refund'/'success':
+            // abaikan — pembayaran yang sudah sukses tidak boleh turun status.
           }
+        } catch (syncErr) {
+          logger.warn({ err: syncErr && syncErr.message, orderId }, '[GET_PAYMENT_SYNC] sinkronisasi Midtrans dilewati/gagal');
         }
       }
 
       const tickets = await Payment.getTicketsByOrderId(orderId);
+      const isAdmin = req.user && (req.user.role === 'Admin' || req.user.role === 'SuperAdmin');
+      const safePayments = isAdmin
+        ? payments
+        : payments.map((p) => {
+            if (!p || typeof p !== 'object') return p;
+            const { refunded_by, refunded_by_name, ...rest } = p;
+            return rest;
+          });
       return res.status(200).json({
         success: true,
         message: 'Status pembayaran.',
-        data: { order: result.order, items: result.items, payments, tickets }
+        data: { order: result.order, items: result.items, payments: safePayments, tickets }
       });
     } catch (error) {
       mapError(error, res, 'Error in paymentsController');

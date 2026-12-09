@@ -48,14 +48,15 @@ async function createTransaction(payload) {
 async function getTransactionStatus(orderId) {
   const serverKey = getServerKey();
   const auth = Buffer.from(serverKey + ':').toString('base64');
-  const res = await fetch(`${apiBaseUrl()}/${orderId}/status`, {
+  const res = await fetch(`${apiBaseUrl()}/${encodeURIComponent(orderId)}/status`, {
     method: 'GET',
     headers: {
       Accept: 'application/json',
       Authorization: `Basic ${auth}`
-    }
+    },
+    signal: AbortSignal.timeout(8000)
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data && (data.status_message || data.error_messages) ? JSON.stringify(data.status_message || data.error_messages) : 'Midtrans Status API error');
     err.status = res.status;

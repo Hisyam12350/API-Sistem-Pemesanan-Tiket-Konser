@@ -1,23 +1,50 @@
 const crypto = require('crypto');
 const pool = require('../config/db.js');
 
-const PAYMENT_COLUMNS = 'id, order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id, needs_refund, created_at';
+const BASE_PAYMENT_COLUMNS = 'id, order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id, needs_refund, created_at';
+const AUDIT_PAYMENT_COLUMNS = 'refunded_at, refunded_by, refund_reference, refund_note';
+const FULL_PAYMENT_COLUMNS = `${BASE_PAYMENT_COLUMNS}, ${AUDIT_PAYMENT_COLUMNS}`;
+
+function prefixColumns(cols, alias) {
+  return cols
+    .split(',')
+    .map((col) => `${alias}.${col.trim()}`)
+    .join(', ');
+}
+
+function isMissingAuditColumnError(err) {
+  return Boolean(err && err.code === '42703');
+}
 
 // Kolom yang boleh diubah lewat updatePayment (daftar putih: nama kolom tidak pernah berasal dari input).
 const UPDATABLE_PAYMENT_COLUMNS = ['status', 'payment_method', 'snap_token', 'redirect_url', 'needs_refund'];
 
 const Payment = {
   async findByOrderId(orderId) {
-    const res = await pool.query(
-      `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE order_id = $1 ORDER BY created_at DESC`,
-      [orderId]
-    );
-    return res.rows;
+    try {
+      const res = await pool.query(
+        `SELECT ${prefixColumns(FULL_PAYMENT_COLUMNS, 'p')},
+                ru.username AS refunded_by_name
+           FROM payments p
+           LEFT JOIN users ru ON ru.id = p.refunded_by
+          WHERE p.order_id = $1
+          ORDER BY p.created_at DESC`,
+        [orderId]
+      );
+      return res.rows;
+    } catch (err) {
+      if (!isMissingAuditColumnError(err)) throw err;
+      const fallback = await pool.query(
+        `SELECT ${BASE_PAYMENT_COLUMNS} FROM payments WHERE order_id = $1 ORDER BY created_at DESC`,
+        [orderId]
+      );
+      return fallback.rows;
+    }
   },
 
   async findPendingByOrderId(orderId) {
     const res = await pool.query(
-      `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE order_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
+      `SELECT ${BASE_PAYMENT_COLUMNS} FROM payments WHERE order_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
       [orderId]
     );
     return res.rows[0] || null;
@@ -25,7 +52,7 @@ const Payment = {
 
   async findByTransactionId(txId) {
     const res = await pool.query(
-      `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE transaction_id = $1 LIMIT 1`,
+      `SELECT ${BASE_PAYMENT_COLUMNS} FROM payments WHERE transaction_id = $1 LIMIT 1`,
       [txId]
     );
     return res.rows[0] || null;
@@ -33,7 +60,7 @@ const Payment = {
 
   async createPayment({ order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id }) {
     const res = await pool.query(
-      `INSERT INTO payments (order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${PAYMENT_COLUMNS}`,
+      `INSERT INTO payments (order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${BASE_PAYMENT_COLUMNS}`,
       [order_id, transaction_id, payment_method, amount, status, snap_token, redirect_url, midtrans_order_id]
     );
     return res.rows[0];
@@ -54,12 +81,25 @@ const Payment = {
     } else if (updates.status && updates.status !== 'refunded') {
       statusGuard = " AND status = 'pending'";
     }
+    const fieldsWithAudit =
+      updates.status === 'refunded'
+        ? [...fields, 'refunded_at = COALESCE(refunded_at, NOW())']
+        : fields;
     values.push(id);
-    const res = await pool.query(
-      `UPDATE payments SET ${fields.join(', ')} WHERE id = $${idx}${statusGuard} RETURNING ${PAYMENT_COLUMNS}`,
-      values
-    );
-    return res.rows[0];
+    try {
+      const res = await pool.query(
+        `UPDATE payments SET ${fieldsWithAudit.join(', ')} WHERE id = $${idx}${statusGuard} RETURNING ${FULL_PAYMENT_COLUMNS}`,
+        values
+      );
+      return res.rows[0];
+    } catch (err) {
+      if (!isMissingAuditColumnError(err)) throw err;
+      const fallback = await pool.query(
+        `UPDATE payments SET ${fields.join(', ')} WHERE id = $${idx}${statusGuard} RETURNING ${BASE_PAYMENT_COLUMNS}`,
+        values
+      );
+      return fallback.rows[0];
+    }
   },
 
   async getOrderWithItems(orderId) {
@@ -226,25 +266,103 @@ const Payment = {
   },
 
   // Daftar pembayaran yang uangnya sudah masuk tetapi order-nya sudah tidak aktif (perlu refund manual).
-  async listNeedsRefund() {
-    const res = await pool.query(
-      `SELECT p.id, p.order_id, p.transaction_id, p.amount, p.status, p.created_at,
-              o.status_order, o.cutsomer_id, u.username, u.email
-         FROM payments p
-         JOIN orders o ON o.id = p.order_id
-         LEFT JOIN users u ON u.id = o.cutsomer_id
-        WHERE p.needs_refund = TRUE
-        ORDER BY p.created_at DESC`
-    );
+  // Menyertakan info event (LEFT JOIN LATERAL) & payment_method; mendukung filter opsional ?q=&page=&limit=.
+  async listNeedsRefund(filters = {}) {
+    const { q, page, limit } = filters || {};
+    const whereParts = ['p.needs_refund = TRUE'];
+    const params = [];
+
+    const searchTerm =
+      typeof q === 'string' && q.trim()
+        ? `%${q.trim().replace(/[\\%_]/g, '\\$&')}%`
+        : null;
+    if (searchTerm) {
+      params.push(searchTerm);
+      const idx = params.length;
+      whereParts.push(
+        `(p.order_id::text ILIKE $${idx} ESCAPE '\\' OR COALESCE(p.transaction_id, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(p.payment_method, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(u.username, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(u.email, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(ev.nama_event, '') ILIKE $${idx} ESCAPE '\\')`
+      );
+    }
+
+    const whereSql = `WHERE ${whereParts.join(' AND ')}`;
+    const baseJoins = `
+      FROM payments p
+      JOIN orders o ON o.id = p.order_id
+      LEFT JOIN users u ON u.id = o.cutsomer_id
+      LEFT JOIN LATERAL (
+        SELECT e.id AS event_id,
+               e.nama_event,
+               e.waktu_event,
+               COALESCE(SUM(oi.jumlah), 0)::int AS total_tickets
+          FROM order_items oi
+          JOIN ticket_categories tc ON tc.id = oi.kategori_id
+          JOIN events e ON e.id = tc.event_id
+         WHERE oi.order_id = p.order_id
+         GROUP BY e.id, e.nama_event, e.waktu_event
+         LIMIT 1
+      ) ev ON TRUE`;
+
+    const selectSql = `
+      SELECT p.id, p.order_id, p.transaction_id, p.payment_method, p.amount, p.status, p.created_at,
+             o.status_order, o.cutsomer_id, u.username, u.email,
+             ev.event_id, ev.nama_event, ev.waktu_event,
+             COALESCE(ev.total_tickets, 0)::int AS total_tickets
+        ${baseJoins}
+        ${whereSql}
+       ORDER BY p.created_at DESC`;
+
+    const hasPagination =
+      (page !== undefined && page !== '') || (limit !== undefined && limit !== '');
+
+    if (hasPagination) {
+      const safePage = Math.min(100000, Math.max(1, Number.parseInt(page, 10) || 1));
+      const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
+      const offset = (safePage - 1) * safeLimit;
+
+      const countRes = await pool.query(`SELECT COUNT(*)::int AS total ${baseJoins} ${whereSql}`, params);
+      const total = countRes.rows[0] ? countRes.rows[0].total : 0;
+
+      const dataRes = await pool.query(
+        `${selectSql} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, safeLimit, offset]
+      );
+      const totalPages = Math.ceil(total / safeLimit);
+      return {
+        rows: dataRes.rows,
+        pagination: {
+          page: safePage,
+          limit: safeLimit,
+          total,
+          totalPages,
+          total_pages: totalPages
+        }
+      };
+    }
+
+    const res = await pool.query(selectSql, params);
     return res.rows;
   },
 
   async findById(id) {
-    const res = await pool.query(
-      `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE id = $1 LIMIT 1`,
-      [id]
-    );
-    return res.rows[0] || null;
+    try {
+      const res = await pool.query(
+        `SELECT ${prefixColumns(FULL_PAYMENT_COLUMNS, 'p')},
+                ru.username AS refunded_by_name
+           FROM payments p
+           LEFT JOIN users ru ON ru.id = p.refunded_by
+          WHERE p.id = $1
+          LIMIT 1`,
+        [id]
+      );
+      return res.rows[0] || null;
+    } catch (err) {
+      if (!isMissingAuditColumnError(err)) throw err;
+      const fallback = await pool.query(
+        `SELECT ${BASE_PAYMENT_COLUMNS} FROM payments WHERE id = $1 LIMIT 1`,
+        [id]
+      );
+      return fallback.rows[0] || null;
+    }
   },
 
   // Tandai pembayaran yang sudah di-refund manual oleh admin (keluar dari daftar needs_refund).
@@ -266,7 +384,7 @@ const Payment = {
         [orderId]
       );
       const payRes = await client.query(
-        `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE`,
+        `SELECT ${BASE_PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE`,
         [paymentId]
       );
       if (payRes.rows.length === 0) {
@@ -310,7 +428,7 @@ const Payment = {
                   refund_reference = COALESCE($3, refund_reference),
                   refund_note = COALESCE($4, refund_note)
             WHERE id = $1
-        RETURNING ${PAYMENT_COLUMNS}`,
+        RETURNING ${FULL_PAYMENT_COLUMNS}`,
           [paymentId, adminId, refundReference, refundNote]
         );
         await client.query('RELEASE SAVEPOINT sp_payment_refund_audit');
@@ -322,7 +440,7 @@ const Payment = {
             `UPDATE payments
                 SET status = 'refunded', needs_refund = FALSE
               WHERE id = $1
-          RETURNING ${PAYMENT_COLUMNS}`,
+          RETURNING ${BASE_PAYMENT_COLUMNS}`,
             [paymentId]
           );
         } else {

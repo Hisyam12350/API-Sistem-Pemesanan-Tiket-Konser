@@ -102,6 +102,20 @@ describe('Webhook: alur sah', () => {
     expect(Payment.updatePayment).toHaveBeenCalledWith(99, { status: 'success' });
   });
 
+  test('webhook menyimpan midtransData.payment_type aktual ke payments.payment_method bila tersedia', async () => {
+    midtrans.getTransactionStatus.mockResolvedValueOnce({
+      order_id: TX,
+      status_code: '200',
+      gross_amount: '150000.00',
+      transaction_status: 'settlement',
+      fraud_status: 'accept',
+      payment_type: 'QRIS'
+    });
+    const res = await request(app).post('/api/payments/notification').send(notif());
+    expect(res.status).toBe(200);
+    expect(Payment.updatePayment).toHaveBeenCalledWith(99, { status: 'success', payment_method: 'qris' });
+  });
+
   test('notifikasi duplikat tetap idempoten (settle dipanggil lagi tapi aman: already_paid)', async () => {
     Payment.findByTransactionId.mockResolvedValue({ id: 99, order_id: 10, transaction_id: TX, status: 'success' });
     Payment.settleOrderPaid.mockResolvedValue({ outcome: 'already_paid', tickets: [] });

@@ -673,6 +673,10 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | **Hapus Genre Masih Dipakai Event** | `DELETE /api/genres/:id` untuk genre dengan `event_count > 0` | `409 Conflict` (dicegah guard aplikasi & FK `events.genre_id ON DELETE RESTRICT`) |
 | **Body Kosong `{}` pada Update Master Data** | `PUT /api/genres/1` atau `PUT /api/venue-types/1` dengan `{}` atau `{ "foo": "bar" }` | `400 Bad Request` (`message` menampilkan pesan `formErrors` *"Minimal satu field ... harus diisi untuk diperbarui."*) |
 | **Ikon Slug Invalid / `:id` Overflow INT4 pada Master Data** | `POST /api/venue-types` dengan `ikon: "Trophy!"` atau `GET /api/genres/2147483648` | `400 Bad Request` |
+| **Auto-Sync Late Payment & Non-Sukses Midtrans** | `GET /api/payments/:orderId` saat Midtrans `settlement` terlambat atau `expire`/`cancel`/`deny` | Respons pertama langsung memuat `needs_refund: true` + `status_order` terbaru (atau menutup order/payment ke `expired`/`cancelled`/`failed`) |
+| **Auto-Sync Refund Manual Dashboard Midtrans (`paid` / `needs_refund`)** | `GET /api/payments/:orderId` pada order `paid` atau `needs_refund: true` setelah refund di Dashboard Midtrans | Status langsung tersinkron ke `refunded` (`needs_refund: false`, `refunded_at` terisi, tiket/order `paid` dibatalkan); `payment_method` terisi kanal aktual (`qris`, `gopay`, `bank_transfer`, dsb.) |
+| **Privasi Audit Refund Customer vs Admin** | `GET /api/payments/:orderId` pada order `refunded` oleh `Admin` vs `Customer` | `Admin` menerima `refunded_at`, `refunded_by`, `refunded_by_name`, `refund_reference`, `refund_note`; `Customer` tidak menerima `refunded_by` & `refunded_by_name` |
+| **Parameter `:id` / `:orderId` Invalid atau Overflow `INT4`** | `GET /api/orders/abc`, `POST /api/orders/2147483648/cancel`, `GET /api/payments/1e3`, `POST /api/payments/abc/create`, `PATCH /api/payments/2147483648/mark-refunded`, `POST /api/refunds/1e3/approve` | `400 Bad Request` tanpa menyentuh database |
 
 ---
 
@@ -707,13 +711,13 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | `/api/seats/:id` | DELETE | Admin, SuperAdmin | Hapus 1 kursi berstatus `available` yang belum terikat order/tiket |
 | `/api/seats` | DELETE | Admin, SuperAdmin | Hapus massal kursi `available` (`{ seat_ids }`) |
 | `/api/orders` | POST, GET | Customer, Admin, SuperAdmin | Buat pesanan (checkout) & daftar pesanan (`?status=&q=&page=&limit=`) |
-| `/api/orders/:id` | GET | Customer, Admin, SuperAdmin | Detail pesanan beserta rincian item & kursi |
-| `/api/orders/:id/cancel` | POST | Customer, Admin, SuperAdmin | Batalkan pesanan pending |
-| `/api/payments/:orderId/create` | POST | Customer, Admin, SuperAdmin | Buat transaksi Snap Token Midtrans |
-| `/api/payments/:orderId` | GET | Customer, Admin, SuperAdmin | Status & sinkronisasi pembayaran dengan Midtrans |
-| `/api/payments/notification` | POST | Publik | Webhook notifikasi pembayaran dari Midtrans |
-| `/api/payments/needs-refund` | GET | Admin, SuperAdmin | Daftar pembayaran terlambat yang butuh refund |
-| `/api/payments/:id/mark-refunded` | PATCH | Admin, SuperAdmin | Selesaikan refund pembayaran (`mode: "hybrid" \| "manual"`) |
+| `/api/orders/:id` | GET | Customer, Admin, SuperAdmin | Detail pesanan ter-enrich (`buyer_name`, `buyer_email`, `nama_event`, `waktu_event`, `total_tickets`), rincian item & kursi (validasi `:id` INT4) |
+| `/api/orders/:id/cancel` | POST | Customer, Admin, SuperAdmin | Batalkan pesanan pending (validasi `:id` INT4) |
+| `/api/payments/:orderId/create` | POST | Customer, Admin, SuperAdmin | Buat transaksi Snap Token Midtrans (validasi `:orderId` INT4) |
+| `/api/payments/:orderId` | GET | Customer, Admin, SuperAdmin | Detail order + auto-sync Midtrans lengkap (late payment, `expire`/`cancel`/`deny`, deteksi refund `paid`/`needs_refund`, `payment_method` aktual, audit refund dengan privasi role; validasi `:orderId` INT4) |
+| `/api/payments/notification` | POST | Publik | Webhook notifikasi pembayaran dari Midtrans (simpan `payment_method` aktual & `refunded_at`) |
+| `/api/payments/needs-refund` | GET | Admin, SuperAdmin | Daftar pembayaran terlambat ter-enrich (`payment_method`, `event_id`, `nama_event`, `waktu_event`, `total_tickets`, filter opsional `?q=&page=&limit=`) |
+| `/api/payments/:id/mark-refunded` | PATCH | Admin, SuperAdmin | Selesaikan refund pembayaran (`mode: "hybrid" \| "manual"`, validasi `:id` INT4, mengembalikan kolom audit refund) |
 | `/api/refunds` | POST | Customer | Ajukan refund penuh untuk pesanan `paid` (H-1, 0 tiket scanned) |
 | `/api/refunds` | GET | Customer, Admin, SuperAdmin | Daftar pengajuan refund (`?status=&q=&page=&limit=`) |
 | `/api/refunds/order/:orderId` | GET | Customer, Admin, SuperAdmin | Status pengajuan refund terakhir untuk satu order |

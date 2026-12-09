@@ -1,9 +1,10 @@
 const { z } = require('zod');
+const { strictPositiveInt, MAX_PG_INT } = require('./venueValidator');
 
 const emptyToNull = (val) => (val === '' ? null : val);
 
 const createRefundSchema = z.object({
-  order_id: z.coerce.number().int().positive('order_id harus angka positif'),
+  order_id: strictPositiveInt('order_id', MAX_PG_INT),
   reason: z.string().trim().min(5, 'Alasan refund minimal 5 karakter').max(500, 'Alasan refund maksimal 500 karakter')
 });
 
@@ -24,11 +25,11 @@ const rejectRefundSchema = z.object({
 });
 
 const refundIdParamSchema = z.object({
-  id: z.coerce.number().int().positive('ID refund harus angka positif')
+  id: strictPositiveInt('ID refund', MAX_PG_INT)
 });
 
 const orderIdParamSchema = z.object({
-  orderId: z.coerce.number().int().positive('orderId harus angka positif')
+  orderId: strictPositiveInt('orderId', MAX_PG_INT)
 });
 
 const listRefundQuerySchema = z.object({

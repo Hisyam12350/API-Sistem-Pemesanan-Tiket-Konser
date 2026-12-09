@@ -229,7 +229,31 @@ const Order = {
 
   async getOrderById(id, userId, role) {
     await expireOverdueOrders();
-    const result = await pool.query('SELECT ' + ORDER_COLUMNS + ' FROM orders WHERE id = $1', [id]);
+    const result = await pool.query(
+      `SELECT o.id, o.cutsomer_id, o.total_pembayaran, o.status_order, o.batas_waktu_bayar, o.created_at,
+              u.username AS buyer_name,
+              u.email AS buyer_email,
+              ev.event_id,
+              ev.nama_event,
+              ev.waktu_event,
+              COALESCE(ev.total_tickets, 0)::int AS total_tickets
+         FROM orders o
+         LEFT JOIN users u ON u.id = o.cutsomer_id
+         LEFT JOIN LATERAL (
+           SELECT e.id AS event_id,
+                  e.nama_event,
+                  e.waktu_event,
+                  COALESCE(SUM(oi.jumlah), 0)::int AS total_tickets
+             FROM order_items oi
+             JOIN ticket_categories tc ON tc.id = oi.kategori_id
+             JOIN events e ON e.id = tc.event_id
+            WHERE oi.order_id = o.id
+            GROUP BY e.id, e.nama_event, e.waktu_event
+            LIMIT 1
+         ) ev ON TRUE
+        WHERE o.id = $1`,
+      [id]
+    );
     if (result.rows.length === 0) return null;
     const order = result.rows[0];
     if (!isAdminRole(role) && Number(order.cutsomer_id) !== Number(userId)) {

@@ -291,17 +291,17 @@ Semua endpoint API diawali dengan base path: `/api`
 |---|---|---|---|
 | POST | `/api/orders` | Customer, Admin, SuperAdmin | Buat pesanan dari kursi yang terkunci (`{ seat_ids }`) |
 | GET | `/api/orders` | Customer, Admin, SuperAdmin | Daftar pesanan user/admin lengkap dengan `buyer_name`, `nama_event`, `total_tickets` (mendukung `?status=&q=&page=&limit=`) |
-| GET | `/api/orders/:id` | Customer, Admin, SuperAdmin | Detail pesanan, rincian tiket kategori, & daftar kursi |
-| POST | `/api/orders/:id/cancel` | Customer, Admin, SuperAdmin | Batalkan pesanan pending (kuota & kursi dipulihkan) |
+| GET | `/api/orders/:id` | Customer, Admin, SuperAdmin | Detail pesanan ter-enrich (`buyer_name`, `buyer_email`, `event_id`, `nama_event`, `waktu_event`, `total_tickets`), rincian kategori, & daftar kursi (validasi `:id` integer `INT4`) |
+| POST | `/api/orders/:id/cancel` | Customer, Admin, SuperAdmin | Batalkan pesanan pending (validasi `:id` integer `INT4`; kuota & kursi dipulihkan) |
 
 ### 💳 Pembayaran Midtrans Snap (`/api/payments`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| POST | `/api/payments/:orderId/create` | Customer, Admin, SuperAdmin | Buat transaksi Midtrans Snap token & redirect URL |
-| GET | `/api/payments/:orderId` | Customer, Admin, SuperAdmin | Cek status pembayaran & sinkronisasi dengan Midtrans |
-| POST | `/api/payments/notification` | Publik | Webhook notifikasi otomatis dari server Midtrans |
-| GET | `/api/payments/needs-refund` | Admin, SuperAdmin | Pembayaran yang uangnya masuk tetapi order sudah expired/batal (perlu refund manual di dashboard Midtrans) |
-| PATCH | `/api/payments/:id/mark-refunded` | Admin, SuperAdmin | Menyelesaikan refund pembayaran (`needs_refund` / late payment); mendukung `mode: "hybrid"` (coba Midtrans Refund API otomatis, mengembalikan `422 requires_manual_fallback` jika tidak didukung) atau `mode: "manual"` + `refund_reference` & `refund_note` |
+| POST | `/api/payments/:orderId/create` | Customer, Admin, SuperAdmin | Buat transaksi Midtrans Snap token & redirect URL (validasi `:orderId` integer `INT4`) |
+| GET | `/api/payments/:orderId` | Customer, Admin, SuperAdmin | Detail order + auto-sync Midtrans lengkap (settlement, *late payment* langsung membawa `needs_refund: true`, `expire`/`cancel`/`deny`, deteksi `refund`/`chargeback` pada order `paid` & `needs_refund`, simpan `payment_method` aktual, audit refund dengan redaksi `refunded_by`/`refunded_by_name` untuk `Customer`, timeout 8 detik + fallback DB) |
+| POST | `/api/payments/notification` | Publik | Webhook notifikasi otomatis dari server Midtrans (ikut menyimpan `payment_type` aktual ke `payment_method` & mengisi `refunded_at` saat refund) |
+| GET | `/api/payments/needs-refund` | Admin, SuperAdmin | Pembayaran terlambat ter-enrich (`payment_method`, `event_id`, `nama_event`, `waktu_event`, `total_tickets`), mendukung filter opsional `?q=&page=&limit=` (tanpa paginasi mengembalikan array langsung) |
+| PATCH | `/api/payments/:id/mark-refunded` | Admin, SuperAdmin | Menyelesaikan refund pembayaran (`needs_refund` / late payment; validasi `:id` integer `INT4`); mendukung `mode: "hybrid"` atau `mode: "manual"` + `refund_reference` & `refund_note` dan mengembalikan kolom audit refund |
 
 ### 💸 Pengajuan Refund (`/api/refunds`)
 | Method | Endpoint | Akses | Keterangan |
@@ -462,6 +462,7 @@ API/
 │   │   ├── limits.test.js
 │   │   ├── master-data.test.js
 │   │   ├── payment-state.test.js
+│   │   ├── payment-sync.test.js
 │   │   ├── redis-store.test.js
 │   │   ├── refunds.test.js
 │   │   ├── scanner.test.js

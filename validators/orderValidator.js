@@ -1,5 +1,10 @@
 const { z } = require('zod');
 const { MAX_SEATS_PER_ORDER } = require('../config/limits.js');
+const { strictPositiveInt, MAX_PG_INT } = require('./venueValidator');
+
+const orderIdParamSchema = z.object({
+  id: strictPositiveInt('ID order', MAX_PG_INT)
+});
 
 const createOrderSchema = z.object({
   seat_ids: z
@@ -9,5 +14,6 @@ const createOrderSchema = z.object({
 });
 
 module.exports = {
+  orderIdParamSchema,
   createOrderSchema
 };
