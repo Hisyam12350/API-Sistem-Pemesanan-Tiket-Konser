@@ -1,4 +1,22 @@
 const supabase = require('../config/supabase');
+const pool = require('../config/db');
+const { MAX_PG_INT } = require('../validators/venueValidator');
+
+function escapeLike(str) {
+  return String(str).replace(/[\\%_]/g, '\\$&');
+}
+
+function formatUserRow(row) {
+  return {
+    id: Number(row.id),
+    username: row.username,
+    email: row.email,
+    role: row.role,
+    created_at: row.created_at
+  };
+}
+
+const ALLOWED_ROLES = ['SuperAdmin', 'Admin', 'Customer', 'Scanner'];
 
 const userModel = {
   async createUser({ username, email, password, role = 'Customer' }) {
@@ -45,44 +63,102 @@ const userModel = {
     return data;
   },
 
+  async getSummary() {
+    const { rows } = await pool.query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE role = 'SuperAdmin')::int AS super_admin,
+        COUNT(*) FILTER (WHERE role = 'Admin')::int AS admin,
+        COUNT(*) FILTER (WHERE role = 'Customer')::int AS customer,
+        COUNT(*) FILTER (WHERE role = 'Scanner')::int AS scanner,
+        COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')::int AS joined_last_7_days
+      FROM users
+    `);
+    const row = rows[0] || {};
+    const superAdmin = Number(row.super_admin || 0);
+    const admin = Number(row.admin || 0);
+    const customer = Number(row.customer || 0);
+    const scanner = Number(row.scanner || 0);
+    return {
+      total: Number(row.total || 0),
+      by_role: {
+        SuperAdmin: superAdmin,
+        Admin: admin,
+        Customer: customer,
+        Scanner: scanner
+      },
+      admin_group: superAdmin + admin,
+      joined_last_7_days: Number(row.joined_last_7_days || 0)
+    };
+  },
+
   async getAllUsers(filters = {}) {
     const { role, q, search, page, limit } = filters;
     const hasPagination =
       (page !== undefined && page !== '') || (limit !== undefined && limit !== '');
 
-    const cols = 'id, username, email, role, created_at';
-    let query = (
-      hasPagination
-        ? supabase.from('users').select(cols, { count: 'exact' })
-        : supabase.from('users').select(cols)
-    ).order('id', { ascending: true });
+    const whereParts = [];
+    const params = [];
 
-    const allowedRoles = ['SuperAdmin', 'Admin', 'Customer', 'Scanner'];
-    if (role && allowedRoles.includes(String(role))) {
-      query = query.eq('role', String(role));
+    if (role === 'admin_group') {
+      whereParts.push("role IN ('Admin', 'SuperAdmin')");
+    } else if (role && ALLOWED_ROLES.includes(String(role))) {
+      params.push(String(role));
+      whereParts.push(`role = $${params.length}`);
     }
 
     const rawSearch = typeof q === 'string' && q.trim() ? q : search;
     if (typeof rawSearch === 'string' && rawSearch.trim()) {
-      const clean = rawSearch.trim().replace(/[,().*"'\\_%]/g, '');
-      if (clean) {
-        query = query.or(`username.ilike.%${clean}%,email.ilike.%${clean}%`);
+      const trimmed = rawSearch.trim();
+      params.push(`%${escapeLike(trimmed)}%`);
+      const likeIdx = params.length;
+      const searchClauses = [
+        `username ILIKE $${likeIdx} ESCAPE '\\'`,
+        `email ILIKE $${likeIdx} ESCAPE '\\'`,
+        `id::text ILIKE $${likeIdx} ESCAPE '\\'`
+      ];
+
+      const idCandidate = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+      if (/^\d+$/.test(idCandidate)) {
+        if (trimmed.startsWith('#')) {
+          params.push(`%${escapeLike(idCandidate)}%`);
+          searchClauses.push(`id::text ILIKE $${params.length} ESCAPE '\\'`);
+        }
+        const numericId = Number(idCandidate);
+        if (Number.isSafeInteger(numericId) && numericId > 0 && numericId <= MAX_PG_INT) {
+          params.push(numericId);
+          searchClauses.unshift(`id = $${params.length}`);
+        }
       }
+
+      whereParts.push(`(${searchClauses.join(' OR ')})`);
     }
 
-    if (hasPagination) {
-      const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
-      const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
-      const from = (safePage - 1) * safeLimit;
-      const to = from + safeLimit - 1;
-      query = query.range(from, to);
+    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const selectCols = 'id, username, email, role, created_at';
 
-      const { data, error, count } = await query;
-      if (error) throw error;
-      const total = typeof count === 'number' ? count : data.length;
+    if (hasPagination) {
+      const safePage = Math.min(100000, Math.max(1, Number.parseInt(page, 10) || 1));
+      const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
+      const offset = (safePage - 1) * safeLimit;
+
+      const countRes = await pool.query(
+        `SELECT COUNT(*)::int AS total FROM users ${whereSql}`,
+        params
+      );
+      const total = countRes.rows[0] ? Number(countRes.rows[0].total) : 0;
+
+      const dataParams = [...params, safeLimit, offset];
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
+      const { rows } = await pool.query(
+        `SELECT ${selectCols} FROM users ${whereSql} ORDER BY id ASC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        dataParams
+      );
+
       const totalPages = Math.ceil(total / safeLimit);
       return {
-        rows: data,
+        rows: rows.map(formatUserRow),
         pagination: {
           page: safePage,
           limit: safeLimit,
@@ -93,9 +169,11 @@ const userModel = {
       };
     }
 
-    const { data, error } = await query;
-    if (error) throw error;
-    return data;
+    const { rows } = await pool.query(
+      `SELECT ${selectCols} FROM users ${whereSql} ORDER BY id ASC`,
+      params
+    );
+    return rows.map(formatUserRow);
   },
 
   async updateUser(id, { username, email, password, role, token_version }) {
@@ -127,6 +205,16 @@ const userModel = {
 
     if (error) throw error;
     return data;
+  },
+
+  async countByRole(role) {
+    const { count, error } = await supabase
+      .from('users')
+      .select('id', { count: 'exact', head: true })
+      .eq('role', role);
+
+    if (error) throw error;
+    return Number.isInteger(count) && count >= 0 ? count : 0;
   }
 };
 

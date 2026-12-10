@@ -225,10 +225,12 @@ Semua endpoint API diawali dengan base path: `/api`
 ### 👤 Manajemen User (`/api/users`)
 | Method | Endpoint | Akses | Keterangan |
 |---|---|---|---|
-| GET | `/api/users` | Admin, SuperAdmin | Daftar pengguna (mendukung `?role=&q=&page=&limit=`) |
-| GET | `/api/users/:id` | Admin, SuperAdmin | Detail data pengguna |
-| PUT | `/api/users/:id` | Admin, SuperAdmin, Customer | Update data pengguna. Customer: hanya akun sendiri & tanpa role. Admin: akun sendiri + Customer/Scanner. SuperAdmin: semua (kecuali role sendiri). Ganti password akun sendiri **dilarang** di endpoint ini (wajib lewat `PUT /api/auth/change-password`); reset password akun lain oleh Admin/SuperAdmin otomatis mencabut JWT lama target |
-| DELETE | `/api/users/:id` | SuperAdmin | Hapus akun pengguna |
+| GET | `/api/users` | Admin, SuperAdmin | Daftar pengguna berbasis `pg` pool (tanpa batas 1.000 baris PostgREST); mendukung `?role=` (`SuperAdmin`/`Admin`/`Customer`/`Scanner`/`admin_group`), `?q=`/`?search=` (username, email, ID numerik maupun `#<id>`, maks. 200 karakter), serta paginasi opsional `?page=&limit=` |
+| GET | `/api/users/summary` | Admin, SuperAdmin | Ringkasan KPI pengguna dalam 1 query SQL atomik (`total`, `by_role`, `admin_group`, `joined_last_7_days`) untuk kebutuhan paginasi penuh sisi server |
+| POST | `/api/users` | Admin, SuperAdmin | Buat akun user/staf baru secara atomik 1 langkah (memakai `globalLimiter`, tidak terpotong `authLimiter`). Admin: hanya `Customer`/`Scanner`; SuperAdmin: seluruh 4 role (default `Customer`); password 8 karakter–72 byte UTF-8; duplikat email → `409 Conflict` |
+| GET | `/api/users/:id` | Admin, SuperAdmin | Detail data pengguna (validasi `:id` integer `INT4` `1..2147483647`) |
+| PUT | `/api/users/:id` | Admin, SuperAdmin, Customer | Update data pengguna (validasi `:id` `INT4`). Customer: hanya akun sendiri & tanpa role. Admin: akun sendiri + Customer/Scanner. SuperAdmin: semua (kecuali role sendiri; disertai *defensive guard* `409` agar minimal tersisa 1 `SuperAdmin`). Ganti password akun sendiri **dilarang** di endpoint ini (wajib lewat `PUT /api/auth/change-password`); reset password akun lain oleh Admin/SuperAdmin otomatis mencabut JWT lama target |
+| DELETE | `/api/users/:id` | SuperAdmin | Hapus akun pengguna (validasi `:id` `INT4`). Melarang hapus akun sendiri (`403`), menolak penghapusan `SuperAdmin` terakhir (`409`), dan mengembalikan pesan `409` spesifik bila akun masih memiliki riwayat pesanan atau pengajuan refund (`23503`) |
 
 ### 🏟️ Tipe Tempat (`/api/venue-types`)
 | Method | Endpoint | Akses | Keterangan |

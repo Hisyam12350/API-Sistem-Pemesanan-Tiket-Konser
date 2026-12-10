@@ -676,7 +676,10 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | **Auto-Sync Late Payment & Non-Sukses Midtrans** | `GET /api/payments/:orderId` saat Midtrans `settlement` terlambat atau `expire`/`cancel`/`deny` | Respons pertama langsung memuat `needs_refund: true` + `status_order` terbaru (atau menutup order/payment ke `expired`/`cancelled`/`failed`) |
 | **Auto-Sync Refund Manual Dashboard Midtrans (`paid` / `needs_refund`)** | `GET /api/payments/:orderId` pada order `paid` atau `needs_refund: true` setelah refund di Dashboard Midtrans | Status langsung tersinkron ke `refunded` (`needs_refund: false`, `refunded_at` terisi, tiket/order `paid` dibatalkan); `payment_method` terisi kanal aktual (`qris`, `gopay`, `bank_transfer`, dsb.) |
 | **Privasi Audit Refund Customer vs Admin** | `GET /api/payments/:orderId` pada order `refunded` oleh `Admin` vs `Customer` | `Admin` menerima `refunded_at`, `refunded_by`, `refunded_by_name`, `refund_reference`, `refund_note`; `Customer` tidak menerima `refunded_by` & `refunded_by_name` |
-| **Parameter `:id` / `:orderId` Invalid atau Overflow `INT4`** | `GET /api/orders/abc`, `POST /api/orders/2147483648/cancel`, `GET /api/payments/1e3`, `POST /api/payments/abc/create`, `PATCH /api/payments/2147483648/mark-refunded`, `POST /api/refunds/1e3/approve` | `400 Bad Request` tanpa menyentuh database |
+| **Parameter `:id` / `:orderId` Invalid atau Overflow `INT4`** | `GET /api/orders/abc`, `POST /api/orders/2147483648/cancel`, `GET /api/payments/1e3`, `POST /api/payments/abc/create`, `PATCH /api/payments/2147483648/mark-refunded`, `POST /api/refunds/1e3/approve`, `GET/PUT/DELETE /api/users/2147483648` | `400 Bad Request` tanpa menyentuh database |
+| **Pembuatan Akun Atomik `POST /api/users` & Batas RBAC** | `Admin` kirim `POST /api/users` dengan `role: "Admin"`/`"SuperAdmin"` atau email duplikat; `Customer`/`Scanner` akses endpoint ini | `403 Forbidden` (sebelum query email/hash) untuk eskalasi/role tidak berhak; `409 Conflict` untuk email duplikat; `201 Created` (`$scrypt$`, tanpa `token_version`/`password`) untuk `Admin` buat `Customer`/`Scanner` dan `SuperAdmin` semua 4 role (terpisah dari `authLimiter`) |
+| **Proteksi SuperAdmin Terakhir & Pesan `23503` Pesanan/Refund** | `DELETE /api/users/:id` pada akun sendiri, pada `SuperAdmin` terakhir (atau `PUT` turunkan role `SuperAdmin` terakhir), atau pada Customer yang masih punya order/refund | Self-delete → `403 Forbidden`; `SuperAdmin` terakhir → `409 Conflict`; akun terikat order/refund (`23503`) → `409 Conflict` (*"Akun tidak dapat dihapus karena masih memiliki riwayat pesanan atau pengajuan refund."*) |
+| **Ringkasan KPI & Pencarian ID Pengguna** | `GET /api/users/summary` (Customer vs Admin) dan `GET /api/users?role=admin_group&q=%231&page=1&limit=10` | `/summary` mengembalikan `403` untuk Customer/Scanner dan `200` (`total`, `by_role`, `admin_group`, `joined_last_7_days`) untuk Admin/SuperAdmin; `?role=admin_group` & `?q=#1` mengembalikan `id` bertipe `number` + `pagination` (`?q` > 200 karakter → `400`) |
 
 ---
 
@@ -689,10 +692,11 @@ Jalankan request `POST /api/auth/login`, `POST /api/auth/register`, atau `PUT /a
 | `/api/auth/me` | GET | Authenticated | Profil user yang sedang login |
 | `/api/auth/change-password` | PUT | Authenticated | Ganti password sendiri (`old_password`, `new_password`), mencabut token lama & mengembalikan `token` baru |
 | `/api/auth/logout` | POST | Authenticated | Mencabut seluruh JWT aktif user di sisi server (`token_version` +1) |
-| `/api/users` | GET | Admin, SuperAdmin | Daftar semua pengguna |
-| `/api/users/:id` | GET | Admin, SuperAdmin | Detail data pengguna |
-| `/api/users/:id` | PUT | Customer, Admin, SuperAdmin | Update pengguna (tanpa ganti password sendiri; reset password akun lain oleh Admin/SuperAdmin mencabut JWT lama target) |
-| `/api/users/:id` | DELETE | SuperAdmin | Hapus akun pengguna |
+| `/api/users` | GET, POST | Admin, SuperAdmin | Daftar pengguna (`?role=` termasuk `admin_group`, `?q=`/`?search=` dukung ID & `#<id>`, `?page=&limit=`, berbasis `pg` pool tanpa batas 1.000 baris) & buat akun user/staf baru atomik 1 langkah (RBAC ketat, terpisah dari `authLimiter`) |
+| `/api/users/summary` | GET | Admin, SuperAdmin | Ringkasan KPI pengguna dalam 1 query SQL atomik (`total`, `by_role`, `admin_group`, `joined_last_7_days`) |
+| `/api/users/:id` | GET | Admin, SuperAdmin | Detail data pengguna (validasi `:id` INT4) |
+| `/api/users/:id` | PUT | Customer, Admin, SuperAdmin | Update pengguna (validasi `:id` INT4; tanpa ganti password sendiri; reset password akun lain mencabut JWT lama target; *defensive guard* `409` untuk `SuperAdmin` terakhir) |
+| `/api/users/:id` | DELETE | SuperAdmin | Hapus akun pengguna (validasi `:id` INT4; tolak self-delete `403`, tolak `SuperAdmin` terakhir `409`, pesan `409` spesifik bila terikat pesanan/refund) |
 | `/api/venue-types` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Daftar (termasuk `venue_count` & `updated_at`) & tambah master tipe tempat konser |
 | `/api/venue-types/:id` | GET, PUT, DELETE | Publik (GET), Admin/SuperAdmin (PUT/DELETE) | Detail, update (`nama_tipe`, `deskripsi`, `ikon` slug), & hapus tipe tempat konser (`409` bila masih dipakai venue) |
 | `/api/venues` | GET, POST | Publik (GET), Admin/SuperAdmin (POST) | Katalog venue ter-enrich (`venue_types`, `linked_event_count`, `active_event`, cari ID) & tambah venue (+ upload `gambar` / `gambar_url` / gerbang & denah) |
