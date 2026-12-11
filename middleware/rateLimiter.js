@@ -1,7 +1,28 @@
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = rateLimit;
 const { RedisStore } = require('rate-limit-redis');
 const { getRedisClient } = require('../config/redis');
 const { logger } = require('../utils/logger');
+
+function parsePositiveIntEnv(name, fallback, { min = 1, max = 10000 } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+}
+
+/**
+ * Kunci kuota per pengguna terautentikasi (`user:<id>`), dengan fallback IPv6-safe (`ip:<subnet>`)
+ * agar beberapa petugas yang mengakses API lewat satu IP server BFF Next.js tidak berebut kuota.
+ */
+function userOrIpKeyGenerator(req) {
+  if (req.user && req.user.id !== undefined && req.user.id !== null) {
+    return `user:${req.user.id}`;
+  }
+  return `ip:${ipKeyGenerator(req.ip || 'unknown')}`;
+}
 
 const rateLimitLogger = {
   error: (err, msg) => logger.error({ err: err && err.message ? err.message : String(err) }, msg || 'rateLimiter store error'),
@@ -21,11 +42,12 @@ function createLimiterStore(prefix) {
   });
 }
 
-function createLimiter(prefix, { windowMs, limit, message, skip }) {
+function createLimiter(prefix, { windowMs, limit, message, skip, keyGenerator }) {
   return rateLimit({
     windowMs,
     limit,
     skip,
+    ...(keyGenerator ? { keyGenerator } : {}),
     standardHeaders: true,
     legacyHeaders: false,
     // Jangan lumpuhkan seluruh API dengan 500 jika Redis mengalami gangguan sesaat;
@@ -39,9 +61,11 @@ function createLimiter(prefix, { windowMs, limit, message, skip }) {
 
 // Default 600 req/15m di dev/prod agar trafik BFF Next.js dari satu IP tidak mudah terkena 429;
 // tetap 100 di NODE_ENV=test agar suite pengujian keamanan rate limiter konsisten.
-const GLOBAL_LIMIT =
-  Number(process.env.RATE_LIMIT_GLOBAL_MAX) ||
-  (process.env.NODE_ENV === 'test' ? 100 : 600);
+const GLOBAL_LIMIT = parsePositiveIntEnv(
+  'RATE_LIMIT_GLOBAL_MAX',
+  process.env.NODE_ENV === 'test' ? 100 : 600,
+  { min: 1, max: 100000 }
+);
 
 const globalLimiter = createLimiter('global', {
   windowMs: 15 * 60 * 1000,
@@ -87,9 +111,14 @@ const uploadLimiter = createLimiter('upload', {
   message: 'Terlalu banyak upload file, coba lagi nanti'
 });
 
+// Kuota scan QR dihitung per petugas (req.user.id) karena verifyToken berjalan lebih dulu
+// pada scannerRoutes.js — beberapa petugas gate di belakang 1 IP BFF tidak saling berebut kuota.
+const SCANNER_LIMIT = parsePositiveIntEnv('RATE_LIMIT_SCANNER_MAX', 60, { min: 1, max: 600 });
+
 const scannerLimiter = createLimiter('scanner', {
   windowMs: 1 * 60 * 1000,
-  limit: 30,
+  limit: SCANNER_LIMIT,
+  keyGenerator: userOrIpKeyGenerator,
   message: 'Terlalu banyak percobaan scan, coba lagi sebentar'
 });
 
@@ -110,5 +139,7 @@ module.exports = {
   scannerLimiter,
   refundLimiter,
   createLimiterStore,
-  createLimiter
+  createLimiter,
+  userOrIpKeyGenerator,
+  parsePositiveIntEnv
 };

@@ -397,7 +397,7 @@ Petugas scanner di gate pintu masuk memindai QR code tiket pengunjung.
 ```bash
 curl -X POST http://localhost:5000/api/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"scanner@mail.com","password":"scanner123"}'
+  -d '{"email":"scanner@test.com","password":"scanner123"}'
 ```
 > Simpan token sebagai `<TOKEN_SCANNER>`.
 

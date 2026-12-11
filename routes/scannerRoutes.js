@@ -5,7 +5,7 @@ const { verifyToken, authorizeRoles } = require('../middleware/authMiddleware');
 const { validate } = require('../middleware/validationMiddleware');
 const {
   checkInSchema,
-  pageQuerySchema,
+  myScannedQuerySchema,
   eventScannedQuerySchema,
   eventParamSchema,
   assignmentParamsSchema,
@@ -16,7 +16,7 @@ const { scannerLimiter } = require('../middleware/rateLimiter');
 router.get(
   '/assigned-events',
   verifyToken,
-  authorizeRoles('Scanner'),
+  authorizeRoles('Scanner', 'Admin', 'SuperAdmin'),
   scannerController.getAssignedEvents
 );
 
@@ -33,8 +33,16 @@ router.get(
   '/scanned-tickets',
   verifyToken,
   authorizeRoles('Scanner', 'Admin', 'SuperAdmin'),
-  validate(pageQuerySchema, 'query'),
+  validate(myScannedQuerySchema, 'query'),
   scannerController.getScannedTickets
+);
+
+router.get(
+  '/events/:eventId/summary',
+  verifyToken,
+  authorizeRoles('Scanner', 'Admin', 'SuperAdmin'),
+  validate(eventParamSchema, 'params'),
+  scannerController.getEventGateSummary
 );
 
 router.get(
